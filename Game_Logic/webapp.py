@@ -1,14 +1,14 @@
 import os
-import secrets
 import time
 from typing import Dict, Optional
 
-from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory, session, url_for
+from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory, url_for
 
-from ronovo_portfolio_auth import portfolio_sso
+from ronovo_portfolio_auth import portfolio_sso, web_session
+from ronovo_portfolio_auth.accounts import PASSWORD_RULE, USERNAME_RULE, Account, AccountError
 from ronovo_portfolio_auth.security_questions import QUESTIONS
 
-from accounts import MAX_DELETED, AccountError, Accounts
+from accounts import MAX_DELETED, Accounts
 from achievements import ACHIEVEMENT_GROUPS, ACHIEVEMENTS, PlayerRecord, new_achievements, pending_achievements
 from main import DEFAULT_DIFFICULTY, DEFAULT_MODE, DIFFICULTIES, MODES, WORLD_ID_PATTERN, Game, world_cost
 from menu import GREAT_OLD_ONES, MAX_NAME_LENGTH, great_old_one, random_name
@@ -17,38 +17,15 @@ from signing import Signer
 # A cycle shorter than this is too fast to animate, so its bar is drawn solid
 SOLID_BAR_SECONDS = 0.25
 
-PORTFOLIO_CHOICE_SECONDS = 10 * 60
 # A tick carries the clicks since the last one, four times a second, so this is far more than a person can click.
 MAX_ACTIONS_PER_REQUEST = 200
 EDITED_SAVE = "This save was changed outside the game, so it can't be loaded."
 # What building a Game from a signed save that is missing fields or has the wrong types raises
 BAD_SAVE_ERRORS = (KeyError, TypeError, ValueError, AttributeError, OverflowError)
-PORTFOLIO_LOGIN_EXPIRED = "Log in with your portfolio account again."
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
 COVERAGE_DIR = os.path.join(ROOT, "coverage")
-
-
-def load_secret_key() -> str:
-    """The session key from the environment, or one generated once and kept in the data folder.
-    It is linked into place so two gunicorn workers starting together can't each make their own."""
-    key = os.environ.get("DEAD_BUT_DREAMING_SECRET_KEY")
-    if key:
-        return key
-    path = os.path.join(DATA_DIR, "secret_key")
-    if not os.path.exists(path):
-        temp = f"{path}.{os.getpid()}"
-        with open(temp, "w") as f:
-            f.write(secrets.token_hex(32))
-        try:
-            os.link(temp, path)
-        except FileExistsError:
-            pass
-        finally:
-            os.remove(temp)
-    with open(path) as f:
-        return f.read().strip()
 
 
 def is_world_id(value) -> bool:
@@ -169,33 +146,14 @@ def build_view(game: Game) -> Dict:
 def create_app() -> Flask:
     app = Flask(__name__)
     os.makedirs(DATA_DIR, exist_ok=True)
-    app.config.update(
-        SECRET_KEY=load_secret_key(),
-        # Every portfolio app shares one host name and browsers don't separate cookies by port,
-        # so this app's login cookie needs a name of its own.
-        SESSION_COOKIE_NAME="dead_but_dreaming_session",
-        SESSION_COOKIE_SAMESITE="Lax",
-        SESSION_COOKIE_SECURE=os.environ.get("SECURE_COOKIES") == "1",
-        MAX_CONTENT_LENGTH=1024 * 1024,
-    )
+    app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+    web_session.configure(app, "dead_but_dreaming", DATA_DIR)
     accounts = Accounts(os.path.join(DATA_DIR, "accounts.db"))
+    login = web_session.LoginSession(accounts)
 
-    def current_user() -> Optional[int]:
-        user_id = session.get("user_id")
-        if user_id is None:
-            return None
-        key = accounts.session_key(user_id)
-        if key is None or not secrets.compare_digest(session.get("session_key", ""), key):
-            session.clear()
-            return None
-        return user_id
-
-    def log_in(user_id: int, username: str):
-        session.clear()
-        session.permanent = True
-        session["user_id"] = user_id
-        session["username"] = username
-        session["session_key"] = accounts.session_key(user_id)
+    @app.errorhandler(AccountError)
+    def refused(error: AccountError):
+        return jsonify(error=str(error)), 400
 
     signer = Signer(app.config["SECRET_KEY"])
 
@@ -214,31 +172,18 @@ def create_app() -> Flask:
 
     def credentials():
         body = json_body()
-        return str(body.get("username", "")).strip(), str(body.get("password", ""))
+        return body.get("username"), body.get("password")
 
-    # The first portfolio login here asks whether to link an account the player already has or make a new one,
-    # so it waits in the session until they choose.
-    def portfolio_login(account: Dict, next_path: Optional[str]):
-        user_id = accounts.linked_user(account["sub"])
-        if user_id is None:
-            session.clear()
-            session["portfolio_pending"] = {"sub": account["sub"], "username": account["username"],
-                                         "expires": time.time() + PORTFOLIO_CHOICE_SECONDS}
-        else:
-            log_in(user_id, accounts.username(user_id))
+    def portfolio_login(portfolio_account: Dict):
+        login.portfolio_login(portfolio_account)
         return redirect(url_for("index"))
 
     def portfolio_error(reason: str):
         return redirect(url_for("index", login_error=portfolio_sso.LOGIN_MESSAGES[reason]))
 
-    def portfolio_pending() -> Optional[Dict]:
-        pending = session.get("portfolio_pending")
-        return pending if pending and pending["expires"] > time.time() else None
-
-    def logged_in(user_id: int) -> Dict:
-        username = accounts.username(user_id)
-        log_in(user_id, username)
-        return jsonify(username=username)
+    def logged_in(account: Account):
+        login.log_in(account)
+        return jsonify(username=account.username)
 
     portfolio_sso.add_flask_routes(app, "dead-but-dreaming", portfolio_login, portfolio_error)
 
@@ -248,27 +193,16 @@ def create_app() -> Flask:
                                difficulties=DIFFICULTIES, default_difficulty=DEFAULT_DIFFICULTY,
                                modes=MODES, default_mode=DEFAULT_MODE,
                                groups=ACHIEVEMENT_GROUPS, portfolio=portfolio_sso.enabled(), questions=QUESTIONS,
-                               portfolio_url=portfolio_sso.portfolio_url() if portfolio_sso.enabled() else "")
+                               portfolio_url=portfolio_sso.portfolio_url(), username_rule=USERNAME_RULE,
+                               password_rule=PASSWORD_RULE)
 
     @app.post("/api/portfolio/link")
     def api_portfolio_link():
-        pending = portfolio_pending()
-        if pending is None:
-            return jsonify(error=PORTFOLIO_LOGIN_EXPIRED), 400
-        username, password = credentials()
-        try:
-            user_id = accounts.check_login(username, password)
-            accounts.link_portfolio(user_id, pending["sub"])
-        except AccountError as error:
-            return jsonify(error=str(error)), 400
-        return logged_in(user_id)
+        return jsonify(username=login.link_waiting(*credentials()).username)
 
     @app.post("/api/portfolio/new")
     def api_portfolio_new():
-        pending = portfolio_pending()
-        if pending is None:
-            return jsonify(error=PORTFOLIO_LOGIN_EXPIRED), 400
-        return logged_in(accounts.portfolio_user(pending["sub"], pending["username"]))
+        return jsonify(username=login.create_waiting().username)
 
     @app.get("/api/random-name")
     def api_random_name():
@@ -322,18 +256,18 @@ def create_app() -> Flask:
         # earned achievements this one's record doesn't know about, so the account's record is merged in before
         # anything is announced, and the reply carries the merged record.
         changed = progress_marker(game) != progress_before
-        user_id = current_user() if body.get("backup") is True or changed or pending_achievements(game, player) else None
-        if user_id is not None:
-            player.merge(stored_record(accounts.record(user_id)))
+        account = login.account() if body.get("backup") is True or changed or pending_achievements(game, player) else None
+        if account is not None:
+            player.merge(stored_record(accounts.record(account.id)))
         new = [{"id": achievement_id,
                 "name": ACHIEVEMENTS[achievement_id].name,
                 "description": ACHIEVEMENTS[achievement_id].description}
                for achievement_id in new_achievements(game, player)]
 
         save = game.save_game_state()
-        if user_id is not None:
-            accounts.store_save(user_id, save, save_rank, save_started)
-            accounts.store_record(user_id, player.earned, player.devours, player.names)
+        if account is not None:
+            accounts.store_save(account.id, save, save_rank, save_started)
+            accounts.store_record(account.id, player.earned, player.devours, player.names)
 
         return jsonify(save=signer.sign(save), view=build_view(game), new_achievements=new,
                        record=signed_record(player))
@@ -342,10 +276,10 @@ def create_app() -> Flask:
     # save adds only what it still holds, and a world in progress adds what it holds and has spent.
     @app.get("/api/stats")
     def api_stats():
-        user_id = current_user()
-        if user_id is None:
+        account = login.account()
+        if account is None:
             return jsonify(error="Not logged in"), 401
-        stored = accounts.load(user_id)
+        stored = accounts.load(account.id)
         player = stored_record(stored)
         sanity = {difficulty: player.devoured(difficulty) * world_cost(difficulty) for difficulty in DIFFICULTIES}
         for save in stored["saves"].values():
@@ -359,46 +293,30 @@ def create_app() -> Flask:
 
     @app.get("/api/account")
     def api_account():
-        pending = portfolio_pending()
-        return jsonify(username=session.get("username") if current_user() is not None else None,
-                       portfolio_pending={"username": pending["username"]} if pending else None)
+        account, waiting = login.account(), login.waiting_name()
+        return jsonify(username=account and account.username,
+                       portfolio_pending=None if waiting is None else {"username": waiting})
 
     @app.post("/api/register")
     def api_register():
-        username, password = credentials()
         body = json_body()
-        try:
-            user_id = accounts.register(username, password, str(body.get("question", "")), str(body.get("answer", "")))
-        except AccountError as error:
-            return jsonify(error=str(error)), 400
-        return logged_in(user_id)
+        return logged_in(accounts.register(*credentials(), body.get("question"), body.get("answer")))
 
     @app.post("/api/login")
     def api_login():
-        username, password = credentials()
         try:
-            user_id = accounts.check_login(username, password)
+            return logged_in(accounts.check_login(*credentials()))
         except AccountError as error:
             return jsonify(error=str(error)), 401
-        return logged_in(user_id)
 
     @app.post("/api/reset-question")
     def api_reset_question():
-        username = str(json_body().get("username", "")).strip()
-        if not username:
-            return jsonify(error="Enter your username"), 400
-        try:
-            return jsonify(question=accounts.security_question(username))
-        except AccountError as error:
-            return jsonify(error=str(error)), 400
+        return jsonify(question=accounts.security_question(json_body().get("username")))
 
     @app.post("/api/reset-password")
     def api_reset_password():
         username, password = credentials()
-        try:
-            accounts.reset_password(username, str(json_body().get("answer", "")), password)
-        except AccountError as error:
-            return jsonify(error=str(error)), 400
+        accounts.reset_password(username, json_body().get("answer"), password)
         return jsonify(reset=True)
 
     @app.get("/coverage/", defaults={"path": ""})
@@ -410,7 +328,7 @@ def create_app() -> Flask:
 
     @app.post("/api/logout")
     def api_logout():
-        session.clear()
+        login.log_out()
         return jsonify(username=None)
 
     # Applies the worlds this browser deleted, merges its saves, achievements and devours into the account, and
@@ -418,13 +336,13 @@ def create_app() -> Flask:
     # A browser that is closing asks for no reply.
     @app.post("/api/sync")
     def api_sync():
-        user_id = current_user()
-        if user_id is None:
+        account = login.account()
+        if account is None:
             return jsonify(error="Not logged in"), 401
         body = json_body()
         deleted = body.get("deleted", [])
         if isinstance(deleted, list):
-            accounts.delete_worlds(user_id, [world_id for world_id in deleted[:MAX_DELETED] if is_world_id(world_id)])
+            accounts.delete_worlds(account.id, [world_id for world_id in deleted[:MAX_DELETED] if is_world_id(world_id)])
         saves = body.get("saves", {})
         if isinstance(saves, dict):
             for save in saves.values():
@@ -432,14 +350,14 @@ def create_app() -> Flask:
                 if save is None:
                     continue
                 try:
-                    accounts.store_save(user_id, Game(load_data=save).save_game_state(), save_rank, save_started)
+                    accounts.store_save(account.id, Game(load_data=save).save_game_state(), save_rank, save_started)
                 except BAD_SAVE_ERRORS:
                     continue
         player = read_player_record(signer.verify(body.get("record")))
-        accounts.store_record(user_id, player.earned, player.devours, player.names)
+        accounts.store_record(account.id, player.earned, player.devours, player.names)
         if body.get("reply") is False:
             return "", 204
-        stored = accounts.load(user_id)
+        stored = accounts.load(account.id)
         return jsonify(saves={name: signer.sign(save) for name, save in stored["saves"].items()},
                        deleted=stored["deleted"], record=signed_record(stored_record(stored)))
 

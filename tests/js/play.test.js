@@ -27,7 +27,8 @@ function page({ portfolio = false } = {}) {
     .replace(/{{ url_for\('(\w+)'\) }}/g, (_, endpoint) => URLS[endpoint])
     .replace(/{%- if portfolio %}([\s\S]*?){% endif %}/, (_, attributes) =>
       (portfolio ? attributes.replace('{{ portfolio_url }}', 'http://portfolio.test') : ''))
-    .replace('{{ max_name_length }}', '20');
+    .replace('{{ max_name_length }}', '20').replace('{{ username_rule }}', 'Username rule.')
+    .replaceAll('{{ password_rule }}', 'Password rule');
   html = loop(html, 'name in great_old_ones', STYLES,
     (item, name) => item.replace('{{ name|lower }}', name.toLowerCase()).replace('{{ name }}', name));
   html = loop(html, 'question in questions', ['Pet?'], (item, question) => item.replace('{{ question }}', question));
@@ -356,10 +357,10 @@ describe('accounts', () => {
   });
 
   it('shows why a login failed', async () => {
-    await boot({ routes: { 'POST /api/login': reply(401, { error: 'Wrong username or password' }) } });
+    await boot({ routes: { 'POST /api/login': reply(401, { error: 'Wrong username or password.' }) } });
     await click($('login-button'));
     await submit($('login-form'));
-    expect($('login-error').textContent).toBe('Wrong username or password');
+    expect($('login-error').textContent).toBe('Wrong username or password.');
     await click($('login-back'));
     expect(shown()).toEqual(['main-menu']);
   });
@@ -435,11 +436,12 @@ describe('accounts', () => {
     $('login-username').value = 'pilot';
     await click($('forgot-password'));
     expect($('reset-username').value).toBe('pilot');
-    expect($('reset-answer').hidden).toBe(true);
+    expect([$('reset-answer').hidden, $('reset-password-rule').hidden]).toEqual([true, true]);
     await submit($('reset-form'));
     expect($('reset-question').textContent).toBe('Pet?');
     expect([$('reset-answer').hidden, $('reset-username').readOnly, $('reset-submit').textContent]).toEqual(
       [false, true, 'Reset Password']);
+    expect($('reset-password-rule').hidden).toBe(false);
     $('reset-answer').value = 'Rex';
     $('reset-password').value = 'newpassword';
     await submit($('reset-form'));
@@ -449,10 +451,10 @@ describe('accounts', () => {
   });
 
   it('says when a reset cannot go ahead, and goes back', async () => {
-    await boot({ routes: { 'POST /api/reset-question': reply(400, { error: 'There is no account with that username' }) } });
+    await boot({ routes: { 'POST /api/reset-question': reply(400, { error: 'There is no account with that username.' }) } });
     await click($('forgot-password'));
     await submit($('reset-form'));
-    expect($('reset-error').textContent).toBe('There is no account with that username');
+    expect($('reset-error').textContent).toBe('There is no account with that username.');
     await click($('reset-back'));
     expect(shown()).toEqual(['login']);
   });
@@ -482,14 +484,14 @@ describe('accounts', () => {
       'POST /api/sync': { saves: {}, deleted: [], record: record() } };
     await boot({ portfolio: true, routes: { ...pending, 'POST /api/portfolio/link': () => {
       tries += 1;
-      return tries === 1 ? reply(400, { error: 'Wrong username or password' }) : { username: 'pilot' };
+      return tries === 1 ? reply(400, { error: 'Wrong username or password.' }) : { username: 'pilot' };
     } } });
     expect(shown()).toEqual(['account-link']);
     expect($('account-link-name').textContent).toBe('Gambler');
     expect($('account-link-username').value).toBe('Gambler');
     $('account-link-password').value = 'wrong';
     await submit($('account-link-form'));
-    expect($('account-link-error').textContent).toBe('Wrong username or password');
+    expect($('account-link-error').textContent).toBe('Wrong username or password.');
     await submit($('account-link-form'));
     expect($('account-name').textContent).toBe('pilot');
 

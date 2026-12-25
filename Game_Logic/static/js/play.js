@@ -450,7 +450,7 @@
     // password change it.
     function showResetStep(question) {
         $("reset-question").textContent = question || "";
-        for (const id of ["reset-question", "reset-answer", "reset-password"]) $(id).hidden = !question;
+        for (const id of ["reset-question", "reset-answer", "reset-password", "reset-password-rule"]) $(id).hidden = !question;
         $("reset-username").readOnly = Boolean(question);
         $("reset-submit").textContent = question ? "Reset Password" : "Next";
     }

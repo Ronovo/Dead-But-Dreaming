@@ -1,9 +1,9 @@
-import os
 import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from ronovo_portfolio_auth import portfolio_sso
+from ronovo_portfolio_auth import portfolio_sso, web_session
+from ronovo_portfolio_auth.accounts import PASSWORD_RULE, USERNAME_RULE
 from ronovo_portfolio_auth.security_questions import QUESTIONS
 
 import webapp
@@ -20,11 +20,9 @@ def portfolio(monkeypatch):
     monkeypatch.setenv("PORTFOLIO_SSO_PUBLIC_KEY", PUBLIC_KEY)
 
 
-def portfolio_login(client, sub="7", username="Gambler", token=None):
-    client.get("/sso/login")
-    with client.session_transaction() as session:
-        state = session["portfolio_state"]
-    token = token or portfolio_sso.issue(KEY, "dead-but-dreaming", sub, username)
+def portfolio_login(client, sub="7", username="Gambler", aud="dead-but-dreaming"):
+    state = parse_qs(urlsplit(client.get("/sso/login").location).query)["state"][0]
+    token = portfolio_sso.issue(KEY, aud, sub, username, state)
     return client.post("/sso/callback", data={"state": state, "token": token})
 
 
@@ -48,6 +46,13 @@ def test_the_page_offers_every_difficulty_and_name(client):
 
 def test_the_page_offers_the_portfolio_login_when_it_is_on(client, portfolio):
     assert "http://portfolio.test" in client.get("/").get_data(as_text=True)
+
+
+def test_the_page_states_the_username_and_password_rules(client):
+    page = client.get("/").get_data(as_text=True)
+    login, reset = page.split('id="login"', 1)[1].split('id="reset"', 1)
+    assert f"{USERNAME_RULE} {PASSWORD_RULE}" in login
+    assert PASSWORD_RULE in reset
 
 
 def test_a_random_name_is_a_great_old_one(client):
@@ -102,17 +107,18 @@ def test_the_dream_time_reads_in_minutes_hours_and_days(seconds, shown):
 def test_a_new_password_logs_out_other_browsers(client):
     register(client)
     other = client.application.test_client()
-    other.post("/api/reset-password", json={"username": "pilot", "answer": ANSWER, "password": "anotherpassword"})
+    other.post("/api/reset-password", json={"username": "pilot", "answer": ANSWER, "password": "another-password"})
     assert account(client)["username"] is None
 
 
 def test_account_requests_explain_what_is_wrong(client):
     response = client.post("/api/register", json={"username": "pilot", "password": "short", "question": QUESTIONS[0],
                                                   "answer": ANSWER})
-    assert (response.status_code, response.get_json()["error"]) == (400, "Passwords need at least 8 characters")
-    assert client.post("/api/reset-question", json={"username": " "}).get_json() == {"error": "Enter your username"}
+    assert (response.status_code, response.get_json()["error"]) == (400, PASSWORD_RULE)
+    assert client.post("/api/register", json={}).get_json() == {"error": USERNAME_RULE}
+    assert client.post("/api/reset-question", json={"username": " "}).get_json() == {"error": "Enter your username."}
     response = client.post("/api/reset-question", json={"username": "ghost"})
-    assert response.get_json() == {"error": "There is no account with that username"}
+    assert response.get_json() == {"error": "There is no account with that username."}
 
 
 def test_the_first_portfolio_login_waits_for_a_choice(client, portfolio):
@@ -133,7 +139,7 @@ def test_a_callback_with_no_login_in_progress_goes_back_to_the_menu_with_a_messa
 
 
 def test_a_callback_with_a_bad_token_goes_back_to_the_menu_with_a_message(client, portfolio):
-    response = portfolio_login(client, token="not a token")
+    response = portfolio_login(client, aud="casino")
     assert response.status_code == 302
     assert login_error(response) == ["That portfolio login didn't check out. Try again."]
     assert account(client) == {"username": None, "portfolio_pending": None}
@@ -158,9 +164,10 @@ def test_a_portfolio_login_links_an_existing_account(client, portfolio):
 
 def test_a_waiting_portfolio_login_expires(client, portfolio, monkeypatch):
     portfolio_login(client)
-    later = time.time() + webapp.PORTFOLIO_CHOICE_SECONDS + 1
-    monkeypatch.setattr(webapp.time, "time", lambda: later)
+    later = time.time() + web_session.CHOICE_SECONDS + 1
+    monkeypatch.setattr(web_session.time, "time", lambda: later)
     assert account(client)["portfolio_pending"] is None
+    assert client.post("/api/portfolio/new").get_json() == {"error": web_session.CHOICE_EXPIRED}
 
 
 def test_sync_skips_parts_it_cannot_use(client):
@@ -172,27 +179,11 @@ def test_sync_skips_parts_it_cannot_use(client):
     assert list(stored["saves"]) == ["Azathoth"]
 
 
-def test_the_secret_key_is_made_once_and_kept(tmp_path, monkeypatch):
+def test_a_generated_secret_key_is_kept_in_the_data_folder(tmp_path, monkeypatch):
     monkeypatch.delenv("DEAD_BUT_DREAMING_SECRET_KEY", raising=False)
     monkeypatch.setattr(webapp, "DATA_DIR", str(tmp_path))
-    key = webapp.load_secret_key()
-    assert len(key) == 64
-    assert webapp.load_secret_key() == key
-    assert os.listdir(tmp_path) == ["secret_key"]
-
-
-def test_a_worker_starting_second_uses_the_first_workers_key(tmp_path, monkeypatch):
-    monkeypatch.delenv("DEAD_BUT_DREAMING_SECRET_KEY", raising=False)
-    monkeypatch.setattr(webapp, "DATA_DIR", str(tmp_path))
-    path = tmp_path / "secret_key"
-
-    def first_worker_got_there(_source, _target):
-        path.write_text("first worker's key")
-        raise FileExistsError
-
-    monkeypatch.setattr(webapp.os, "link", first_worker_got_there)
-    assert webapp.load_secret_key() == "first worker's key"
-    assert os.listdir(tmp_path) == ["secret_key"]
+    key = webapp.create_app().secret_key
+    assert (tmp_path / "secret_key").read_text() == key == webapp.create_app().secret_key
 
 
 def test_the_coverage_reports_are_served_from_their_folder(client, monkeypatch, tmp_path):

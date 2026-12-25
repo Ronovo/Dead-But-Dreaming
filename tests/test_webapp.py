@@ -2,6 +2,7 @@ import json
 import time
 
 import pytest
+from ronovo_portfolio_auth.web_session import CHOICE_EXPIRED
 
 import accounts
 import webapp
@@ -252,22 +253,22 @@ def test_a_password_reset_needs_the_right_answer(client):
     client.post("/api/logout")
     question = client.post("/api/reset-question", json={"username": "pilot"}).get_json()["question"]
     assert question
-    wrong = client.post("/api/reset-password", json={"username": "pilot", "answer": "red", "password": "newpassword"})
-    assert wrong.get_json()["error"] == "That answer is wrong"
-    right = client.post("/api/reset-password", json={"username": "pilot", "answer": ANSWER, "password": "newpassword"})
+    wrong = client.post("/api/reset-password", json={"username": "pilot", "answer": "red", "password": "new-password"})
+    assert wrong.get_json()["error"] == "That answer is wrong."
+    right = client.post("/api/reset-password", json={"username": "pilot", "answer": ANSWER, "password": "new-password"})
     assert right.get_json() == {"reset": True}
-    assert client.post("/api/login", json={"username": "pilot", "password": "newpassword"}).status_code == 200
+    assert client.post("/api/login", json={"username": "pilot", "password": "new-password"}).status_code == 200
 
 
 def test_resetting_an_unknown_username_says_there_is_no_account(client):
     response = client.post("/api/reset-question", json={"username": "ghost"})
-    assert response.get_json()["error"] == accounts.NO_ACCOUNT
+    assert response.get_json()["error"] == "There is no account with that username."
 
 
 @pytest.mark.parametrize("url", ["/api/portfolio/link", "/api/portfolio/new"])
 def test_portfolio_choices_need_a_waiting_portfolio_login(client, url):
     response = client.post(url, json={"username": "pilot", "password": PASSWORD})
-    assert response.get_json()["error"] == webapp.PORTFOLIO_LOGIN_EXPIRED
+    assert response.get_json()["error"] == CHOICE_EXPIRED
 
 
 def test_every_difficulty_means_a_devour_on_each_one():

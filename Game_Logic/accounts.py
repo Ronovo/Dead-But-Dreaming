@@ -1,32 +1,12 @@
-import hashlib
 import json
-import re
-import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterable, Optional, Tuple
+from typing import Callable, Dict, Iterable, Tuple
 
-from werkzeug.security import check_password_hash, generate_password_hash
-
-from ronovo_portfolio_auth import security_questions
-from ronovo_portfolio_auth.login_limiter import LockedOut, LoginLimiter
-
-USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,20}$")
-MIN_PASSWORD_LENGTH = 8
-NO_ACCOUNT = "There is no account with that username"
+from ronovo_portfolio_auth import accounts
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    portfolio_sub TEXT UNIQUE,
-    security_question TEXT,
-    security_answer_hash TEXT,
-    reset_failures INTEGER NOT NULL DEFAULT 0,
-    reset_locked_until REAL NOT NULL DEFAULT 0
-);
 CREATE TABLE IF NOT EXISTS saves (
     user_id INTEGER NOT NULL REFERENCES users(id),
     name TEXT NOT NULL,
@@ -61,15 +41,6 @@ MAX_DELETED = 200
 Devour = Tuple[str, int, str]
 
 
-class AccountError(Exception):
-    pass
-
-
-def check_password(password: str):
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise AccountError(f"Passwords need at least {MIN_PASSWORD_LENGTH} characters")
-
-
 def _forget(db, user_id: int, world_id: str):
     """Deletes a world and remembers that it was deleted, so another browser's copy doesn't bring it back."""
     db.execute("DELETE FROM saves WHERE user_id = ? AND world_id = ?", (user_id, world_id))
@@ -81,22 +52,14 @@ def _forget(db, user_id: int, world_id: str):
                (user_id, user_id, MAX_DELETED))
 
 
-class Accounts:
+class Accounts(accounts.Accounts):
+    """The shared accounts, with each one's saves, deleted worlds and record."""
+
     def __init__(self, path: str):
         self.path = path
-        self._logins = LoginLimiter()
-        with self._db() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+        super().__init__(accounts.database(path))
+        with self._connect() as db:
             db.executescript(SCHEMA)
-
-    @contextmanager
-    def _db(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
 
     @contextmanager
     def _write(self):
@@ -113,117 +76,6 @@ class Accounts:
             db.execute("COMMIT")
         finally:
             db.close()
-
-    def register(self, username: str, password: str, question: str, answer: str) -> int:
-        if not USERNAME_PATTERN.match(username):
-            raise AccountError("Usernames are 3-20 letters, numbers, _ or -")
-        check_password(password)
-        problem = security_questions.problem(question, answer)
-        if problem:
-            raise AccountError(problem)
-        try:
-            with self._db() as db:
-                cursor = db.execute(
-                    """INSERT INTO users (username, password_hash, security_question, security_answer_hash)
-                       VALUES (?, ?, ?, ?)""",
-                    (username, generate_password_hash(password), question,
-                     generate_password_hash(security_questions.normalize_answer(answer))))
-                return cursor.lastrowid
-        except sqlite3.IntegrityError:
-            raise AccountError("That username is taken")
-
-    def check_login(self, username: str, password: str) -> int:
-        with self._db() as db:
-            row = db.execute("SELECT id, password_hash FROM users WHERE username = ?", (username,)).fetchone()
-        try:
-            valid = self._logins.attempt(username, lambda: row is not None and check_password_hash(row[1], password))
-        except LockedOut as locked:
-            raise AccountError(str(locked)) from None
-        if not valid:
-            raise AccountError("Wrong username or password")
-        return row[0]
-
-    def username(self, user_id: int) -> Optional[str]:
-        with self._db() as db:
-            row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
-        return row[0] if row else None
-
-    def session_key(self, user_id: int) -> Optional[str]:
-        """Changes whenever the password does, so a login session stored with it ends when the password is
-        reset. None when the account no longer exists."""
-        with self._db() as db:
-            row = db.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
-        return hashlib.sha256(row[0].encode("utf-8")).hexdigest()[:16] if row else None
-
-    def linked_user(self, sub: str) -> Optional[int]:
-        """The account linked to a portfolio account, or None"""
-        with self._db() as db:
-            row = db.execute("SELECT id FROM users WHERE portfolio_sub = ?", (sub,)).fetchone()
-        return row[0] if row else None
-
-    def link_portfolio(self, user_id: int, sub: str):
-        try:
-            with self._db() as db:
-                linked = db.execute("UPDATE users SET portfolio_sub = ? WHERE id = ? AND portfolio_sub IS NULL",
-                                    (sub, user_id)).rowcount
-        except sqlite3.IntegrityError:
-            raise AccountError("Your portfolio account is already linked to another account here")
-        if not linked:
-            raise AccountError("That account is already linked to another portfolio account")
-
-    def portfolio_user(self, sub: str, username: str) -> int:
-        """A new account linked to a portfolio account and named after it. Its password is random and never shown,
-        so logging in with the portfolio account is the only way in."""
-        base = username if USERNAME_PATTERN.match(username) else "player"
-        n = 1
-        while True:
-            user_id = self.linked_user(sub)
-            if user_id is not None:
-                return user_id
-            name = base if n == 1 else f"{base[:20 - len(str(n))]}{n}"
-            try:
-                with self._db() as db:
-                    return db.execute("INSERT INTO users (username, password_hash, portfolio_sub) VALUES (?, ?, ?)",
-                                      (name, generate_password_hash(secrets.token_urlsafe(32)), sub)).lastrowid
-            except sqlite3.IntegrityError:
-                # The name is taken, or a second login for this portfolio account got there first
-                n += 1
-
-    def _reset_account(self, username: str) -> Tuple[int, str, str]:
-        """(id, security question, answer hash) of the account a password reset is for."""
-        with self._db() as db:
-            row = db.execute("SELECT id, security_question, security_answer_hash FROM users WHERE username = ?",
-                             (username,)).fetchone()
-        if row is None:
-            raise AccountError(NO_ACCOUNT)
-        if row[2] is None:
-            raise AccountError("That account has no security question. Log in with your portfolio account.")
-        return row
-
-    def security_question(self, username: str) -> str:
-        return self._reset_account(username)[1]
-
-    def reset_password(self, username: str, answer: str, new_password: str):
-        """Sets a new password when the security answer is right. Too many wrong answers lock resets for a while."""
-        check_password(new_password)
-        user_id, _, answer_hash = self._reset_account(username)
-        # Each try is counted before the answer is checked, in one statement, so answers sent at the same
-        # moment can't all slip in under the limit.
-        with self._db() as db:
-            counted = db.execute("""UPDATE users SET reset_failures = reset_failures + 1
-                                    WHERE id = ? AND reset_locked_until <= ? RETURNING reset_failures""",
-                                 (user_id, time.time())).fetchone()
-        if counted is None or counted[0] > security_questions.MAX_RESET_FAILURES:
-            raise AccountError("Too many wrong answers. Try again in 15 minutes.")
-        if not check_password_hash(answer_hash, security_questions.normalize_answer(answer)):
-            if counted[0] == security_questions.MAX_RESET_FAILURES:
-                with self._db() as db:
-                    db.execute("UPDATE users SET reset_failures = 0, reset_locked_until = ? WHERE id = ?",
-                               (time.time() + security_questions.RESET_LOCK_SECONDS, user_id))
-            raise AccountError("That answer is wrong")
-        with self._db() as db:
-            db.execute("UPDATE users SET password_hash = ?, reset_failures = 0, reset_locked_until = 0 WHERE id = ?",
-                       (generate_password_hash(new_password), user_id))
 
     def store_save(self, user_id: int, save: Dict, rank: Callable[[Dict], tuple], started: Callable[[Dict], float]):
         """Keeps whichever copy of a world ranks higher. A different world under a stored world's name replaces it
@@ -277,7 +129,7 @@ class Accounts:
                            [(user_id, name) for name in set(names) - set(current["names"])])
 
     def record(self, user_id: int) -> Dict:
-        with self._db() as db:
+        with self._connect() as db:
             return self._record(db, user_id)
 
     @staticmethod
@@ -291,7 +143,7 @@ class Accounts:
         }
 
     def load(self, user_id: int) -> Dict:
-        with self._db() as db:
+        with self._connect() as db:
             saves = db.execute("SELECT name, data FROM saves WHERE user_id = ?", (user_id,)).fetchall()
             deleted = db.execute("SELECT world_id FROM deleted_worlds WHERE user_id = ?", (user_id,)).fetchall()
             record = self._record(db, user_id)

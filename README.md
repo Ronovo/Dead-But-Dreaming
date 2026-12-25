@@ -38,7 +38,8 @@ Logging in is optional. Without it, everything stays in the browser. With it, pr
 - While logged in, saves are copied to the account whenever progress changes, every 30 seconds, and when you leave the page. Deleting a world deletes it from the account too, and other browsers drop their copies the next time they sync. A delete made while the server can't be reached waits in the browser and is sent with the next sync. The account remembers its newest 200 deleted worlds.
 - Logging out keeps this browser's copy. On a shared browser, the next account to log in doesn't get it: saves that came from one account are cleared from the browser when a different account logs in, and stay in their own account. Saves made while logged out join whichever account logs in next.
 - Five wrong passwords in a row lock a username's logins for a minute, and a password reset logs the account out of every other browser. Each gunicorn worker counts wrong passwords on its own, so with the image's two workers a username gets up to ten tries a minute.
-- Usernames are public: registering says when one is taken, and **Forgot Password** says when there is no such account.
+- Usernames are public: registering says when one is taken, and **Forgot Password** says when there is no such account. Each worker lets 20 accounts be made in any 10 minutes.
+- Usernames are 3-20 letters, numbers, `_` or `-`, and passwords 8-128 characters with at least one symbol. A login lasts 30 days.
 - Creating an account asks for a security question. **Forgot Password** resets the password with its answer, and
   five wrong answers lock resets for 15 minutes.
 

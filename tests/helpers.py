@@ -3,7 +3,7 @@ from ronovo_portfolio_auth.security_questions import QUESTIONS
 from signing import Signer
 
 SECRET_KEY = "test"
-PASSWORD = "longpassword"
+PASSWORD = "long-password"
 ANSWER = "blue"
 signer = Signer(SECRET_KEY)
 
