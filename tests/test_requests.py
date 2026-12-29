@@ -7,22 +7,14 @@ from ronovo_portfolio_auth.accounts import PASSWORD_RULE, USERNAME_RULE
 from ronovo_portfolio_auth.security_questions import QUESTIONS
 
 import webapp
-from helpers import ANSWER, PASSWORD, new_game, play, register, signer, sync
-from main import DIFFICULTIES, MODES, new_world_id
-from menu import GREAT_OLD_ONES
-
-KEY, PUBLIC_KEY = portfolio_sso.new_key_pair()
-
-
-@pytest.fixture
-def portfolio(monkeypatch):
-    monkeypatch.setenv("PORTFOLIO_SSO_URL", "http://portfolio.test")
-    monkeypatch.setenv("PORTFOLIO_SSO_PUBLIC_KEY", PUBLIC_KEY)
+from game import DIFFICULTIES, MODES
+from helpers import ANSWER, PASSWORD, PORTFOLIO_KEY, new_game, play, register, signer, sync
+from names import GREAT_OLD_ONES
 
 
 def portfolio_login(client, sub="7", username="Gambler", aud="dead-but-dreaming"):
     state = parse_qs(urlsplit(client.get("/sso/login").location).query)["state"][0]
-    token = portfolio_sso.issue(KEY, aud, sub, username, state)
+    token = portfolio_sso.issue(PORTFOLIO_KEY, aud, sub, username, state)
     return client.post("/sso/callback", data={"state": state, "token": token})
 
 
@@ -59,7 +51,8 @@ def test_a_random_name_is_a_great_old_one(client):
     assert client.get("/api/random-name").get_json()["name"] in GREAT_OLD_ONES
 
 
-@pytest.mark.parametrize("body", [{"name": "  "}, {"name": "x" * 21}, {"name": "Azathoth", "difficulty": "nightmare"},
+@pytest.mark.parametrize("body", [{"name": "  "}, {"name": "x" * 21}, {"name": None}, {"name": 5}, {"name": ["Dagon"]},
+                                  {"name": "Azathoth", "difficulty": "nightmare"},
                                   {"name": "Azathoth", "difficulty": 3}])
 def test_a_new_game_needs_a_name_and_a_known_difficulty(client, body):
     assert client.post("/api/new-game", json=body).status_code == 400
@@ -75,28 +68,9 @@ def test_deeply_nested_json_is_refused(client):
     assert client.post("/api/play", data=nested, content_type="application/json").status_code == 400
 
 
-def test_a_signed_save_with_missing_fields_is_refused(client):
-    assert play(client, signer.sign({"player_name": "Azathoth"})).status_code == 400
-
-
-def test_actions_the_game_does_not_know_are_skipped(client):
-    actions = [{"type": "summon", "target": "cultists"}, "resource", {"type": "resource", "target": "cultists"}]
-    view = play(client, new_game(client), actions=actions).get_json()["view"]
-    assert [r["processing"] for r in view["resources"] if r["key"] == "cultists"] == [True]
-
-
-def test_only_valid_devours_and_achievements_are_kept_from_a_record(client):
-    world = new_world_id()
-    record = signer.sign({"achievements": ["cult_leader", "made_up", 7],
-                          "devours": [[world, 1, "quick"], [world, 0, "quick"], [world, True, "quick"],
-                                      ["not-an-id", 1, "quick"], [world, 2, "nightmare"], [world, 3], "x"],
-                          "names": ["Dagon", "dagon", "Azathoth", 7]})
-    returned = play(client, new_game(client), record).get_json()["record"]
-    assert returned["achievements"] == ["cult_leader"]
-    assert returned["devours"] == [[world, 1, "quick"]]
-    assert returned["names"] == ["Dagon"]
-    without = signer.sign({"achievements": [], "devours": "none", "names": "none"})
-    assert play(client, new_game(client), without).get_json()["record"]["names"] == []
+def test_a_signed_save_the_game_cannot_load_is_refused_with_a_reason(client):
+    response = play(client, signer.sign({"player_name": "Azathoth"}))
+    assert (response.status_code, response.get_json()) == (400, {"error": webapp.OLD_SAVE})
 
 
 @pytest.mark.parametrize("seconds, shown", [(61, "1m 01s"), (3661, "1h 01m 01s"), (90061, "1d 01h 01m 01s")])
@@ -135,13 +109,13 @@ def test_a_portfolio_login_without_a_name_still_waits_for_a_choice(client, portf
 def test_a_callback_with_no_login_in_progress_goes_back_to_the_menu_with_a_message(client):
     response = client.post("/sso/callback", data={"state": "stale", "token": "stale"})
     assert response.status_code == 302
-    assert login_error(response) == ["Your portfolio login expired. Try again."]
+    assert login_error(response) == [portfolio_sso.LOGIN_MESSAGES[portfolio_sso.LOGIN_EXPIRED]]
 
 
 def test_a_callback_with_a_bad_token_goes_back_to_the_menu_with_a_message(client, portfolio):
     response = portfolio_login(client, aud="casino")
     assert response.status_code == 302
-    assert login_error(response) == ["That portfolio login didn't check out. Try again."]
+    assert login_error(response) == [portfolio_sso.LOGIN_MESSAGES[portfolio_sso.LOGIN_INVALID]]
     assert account(client) == {"username": None, "portfolio_pending": None}
 
 

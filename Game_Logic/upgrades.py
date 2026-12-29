@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict
 
 
 @dataclass
@@ -48,34 +48,13 @@ RESOURCE_UPGRADES = {
 }
 
 
-def resource_title(resource_key: str) -> str:
-    return resource_key.replace("_", " ").title()
-
-
-class UpgradeManager:
-    def __init__(self):
-        self.upgrades: Dict[str, Upgrade] = {}
-        for resource, (base_cost, names) in RESOURCE_UPGRADES.items():
-            for (step, (upgrade_type, multiplier, cost_factor)), name in zip(UPGRADE_STEPS.items(), names, strict=True):
-                description = f"{multiplier:g}x {upgrade_type.title()} for {resource_title(resource)}"
-                self.upgrades[f"{resource}_{step}"] = Upgrade(name, description, base_cost * cost_factor, multiplier,
-                                                              upgrade_type, resource)
-
-    def purchase(self, upgrade_id: str, sanity: float) -> Tuple[bool, float]:
-        """Returns (success, new_sanity)"""
-        upgrade = self.upgrades.get(upgrade_id)
-        if upgrade is None or upgrade.purchased or sanity < upgrade.cost:
-            return False, sanity
-        upgrade.purchased = True
-        return True, sanity - upgrade.cost
-
-    def for_resource(self, resource_key: str) -> List[Upgrade]:
-        return [upgrade for upgrade in self.upgrades.values() if upgrade.resource == resource_key]
-
-    def get_multiplier(self, resource_key: str) -> Tuple[float, float]:
-        """(production_multiplier, speed_multiplier) from a resource's purchased upgrades"""
-        multipliers = {"production": 1.0, "speed": 1.0}
-        for upgrade in self.for_resource(resource_key):
-            if upgrade.purchased:
-                multipliers[upgrade.upgrade_type] *= upgrade.multiplier
-        return multipliers["production"], multipliers["speed"]
+def new_upgrades(resources: Dict) -> Dict[str, Upgrade]:
+    """Every upgrade for a world's resources, before any difficulty scaling"""
+    upgrades = {}
+    for resource in resources.values():
+        base_cost, names = RESOURCE_UPGRADES[resource.key]
+        for (step, (upgrade_type, multiplier, cost_factor)), name in zip(UPGRADE_STEPS.items(), names, strict=True):
+            description = f"{multiplier:g}x {upgrade_type.title()} for {resource.name}"
+            upgrades[f"{resource.key}_{step}"] = Upgrade(name, description, base_cost * cost_factor, multiplier,
+                                                         upgrade_type, resource.key)
+    return upgrades

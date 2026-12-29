@@ -19,7 +19,7 @@ It runs in the browser on a Python/Flask server.
 - Multiple world system:
   - Buy every upgrade and hire every manager to devour the current world
   - Then keep going in Endless Mode, or let Azathoth reset the world for a new run
-  - Your save counts how many worlds you've destroyed
+  - Your save counts how many worlds you've devoured
 - Achievements, and nine style themes for the page
 - Saves are kept in your browser, and the game catches up on the time it was closed
 - Optional accounts, so progress follows you to other browsers
@@ -62,16 +62,16 @@ Accounts are kept in a SQLite database in the data folder (`DATA_DIR`, `/app/dat
 ```
 Dead-But-Dreaming/
 ├── Game_Logic/
-│   ├── main.py          # Game state, resources, production and saves
-│   ├── upgrades.py      # Upgrade management
-│   ├── menu.py          # Great Old One names
-│   ├── achievements.py  # Achievement definitions and checks
+│   ├── game.py          # A world: resources, production, one tick of play, saves, and which copy an account keeps
+│   ├── upgrades.py      # Upgrade definitions
+│   ├── names.py         # Great Old One names
+│   ├── achievements.py  # The player's record, achievement definitions and checks
 │   ├── accounts.py      # Optional logins and account storage
 │   ├── signing.py       # Signatures that stop edited saves loading
 │   ├── webapp.py        # Flask app and API
 │   ├── templates/       # Page markup
-│   └── static/          # CSS, display script, font, icon
-├── tests/               # pytest suite; js/ holds the display script's Vitest tests
+│   └── static/          # CSS, font, icon, and js/: the display script (play.js) and what the browser keeps (library.js)
+├── tests/               # pytest suite; js/ holds the Vitest tests for static/js/ and the page fixtures they load
 ├── coverage-index/      # The test coverage landing page, the ronovos-coverage-index submodule
 ├── coverage-reports.json # This repo's entry for that page: its name and reports
 ├── docker/git-sync.sh   # Pulls the latest code when the container starts
@@ -100,6 +100,11 @@ pytest
 The display script has its own tests, run with Vitest on Node.js after `npm install` once:
 ```bash
 npm test
+```
+Those tests load the page and the view as the server sends them, from `tests/js/fixtures/`. `pytest` fails when
+those files fall behind the template or the game; refresh them with this, and commit the result:
+```bash
+pytest --update-fixtures
 ```
 
 ### Coverage

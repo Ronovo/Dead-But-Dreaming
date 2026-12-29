@@ -1,31 +1,62 @@
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from main import DIFFICULTIES, MODES, Game
-from menu import GREAT_OLD_ONES
+from game import DIFFICULTIES, MODES, Game, is_world_id
+from names import GREAT_OLD_ONES, great_old_one
 
 # Achievements belong to the player, not to one save, so the browser keeps the player's record and
 # sends it with every request. That is what lets achievements count across saves.
 
-# One devour: (world_id, worlds_destroyed after it, difficulty). The same devour reported twice, by a replayed
+# One devour: (world_id, worlds_devoured after it, difficulty). The same devour reported twice, by a replayed
 # save or by two browsers, is still one entry.
 Devour = Tuple[str, int, str]
 
 
+def is_devour(entry) -> bool:
+    return (isinstance(entry, list) and len(entry) == 3 and is_world_id(entry[0])
+            and isinstance(entry[1], int) and not isinstance(entry[1], bool) and entry[1] > 0
+            and isinstance(entry[2], str) and entry[2] in DIFFICULTIES)
+
+
 @dataclass
 class PlayerRecord:
-    earned: Set[str]
-    devours: Set[Devour]
+    achievements: Set[str] = field(default_factory=set)
+    devours: Set[Devour] = field(default_factory=set)
     names: Set[str] = field(default_factory=set)  # Named Great Old Ones a world has been devoured as
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict]) -> "PlayerRecord":
+        """The record a browser or an account holds, keeping only valid entries. A missing or edited record
+        counts as empty."""
+        data = data or {}
+        achievements, devours, names = data.get("achievements"), data.get("devours"), data.get("names")
+        return cls(
+            achievements={achievement_id for achievement_id in achievements if isinstance(achievement_id, str)
+                          and achievement_id in ACHIEVEMENTS} if isinstance(achievements, list) else set(),
+            devours={tuple(entry) for entry in devours if is_devour(entry)} if isinstance(devours, list) else set(),
+            names={name for name in names if name in GREAT_OLD_ONES} if isinstance(names, list) else set(),
+        )
+
+    def to_dict(self) -> Dict:
+        return {"achievements": sorted(self.achievements),
+                "devours": [list(devour) for devour in sorted(self.devours)],
+                "names": sorted(self.names)}
 
     def devoured(self, difficulty: Optional[str] = None) -> int:
         """Worlds devoured across every save, on one difficulty or, without one, in total"""
         return sum(1 for _, _, devoured_on in self.devours if difficulty is None or devoured_on == difficulty)
 
     def merge(self, other: "PlayerRecord"):
-        self.earned |= other.earned
+        self.achievements |= other.achievements
         self.devours |= other.devours
         self.names |= other.names
+
+    def add_devours(self, game: Game):
+        """Counts the worlds a game devoured this tick, and the named Great Old One it devoured them as"""
+        self.devours.update(game.devoured_now)
+        name = great_old_one(game.player_name)
+        if game.devoured_now and name:
+            self.names.add(name)
 
 
 @dataclass
@@ -37,25 +68,13 @@ class Achievement:
     mode: Optional[str] = None  # Set when the achievement is about one mode
 
 
-def fully_upgraded(game: Game, resource_key: str) -> bool:
-    return all(upgrade.purchased for upgrade in game.upgrade_manager.upgrades.values()
-               if upgrade.resource == resource_key)
-
-
-def devoured_on(difficulty: str) -> Achievement:
+def devoured_on(name: str, difficulty: str) -> Achievement:
     """Devouring a world on a difficulty also counts for every easier one, in DIFFICULTIES order"""
-    names = {
-        "quick": "A Light Snack",
-        "short": "An Appetite Whetted",
-        "recommended": "The Dreamer Wakes",
-        "long_haul": "Strange Aeons",
-        "eternal": "That Is Not Dead Which Can Eternal Lie",
-    }
     ladder = list(DIFFICULTIES)
     hardest = difficulty == ladder[-1]
     description = f"Devour a world on {DIFFICULTIES[difficulty].name}" + ("" if hardest else " or higher")
-    return Achievement(names[difficulty], description,
-                       lambda game, player: (game.devoured_seconds is not None
+    return Achievement(name, description,
+                       lambda game, player: (game.devoured
                                              and ladder.index(game.difficulty) >= ladder.index(difficulty)),
                        difficulty)
 
@@ -72,13 +91,12 @@ def devoured_within(name: str, difficulty: str, minutes: int, mode: str) -> Achi
                    f"in {MODES[mode].name}")
     return Achievement(name, description,
                        lambda game, player: (game.difficulty == difficulty and game.mode == mode
-                                             and game.devoured_seconds is not None
+                                             and game.devoured
                                              and game.devoured_seconds < minutes * 60),
                        difficulty, mode)
 
 
 def devoured_count(name: str, count: int, difficulty: Optional[str] = None) -> Achievement:
-    """Worlds devoured across every save, on one difficulty or, without one, in total"""
     where = f" on {DIFFICULTIES[difficulty].name}" if difficulty else " in total"
     return Achievement(name, f"Devour {count} worlds{where}",
                        lambda game, player: player.devoured(difficulty) >= count, difficulty)
@@ -88,17 +106,17 @@ ACHIEVEMENTS: Dict[str, Achievement] = {
     "cult_leader": Achievement("The First Disciple", "Hire the Cult Leader",
                                lambda game, player: game.resources["cultists"].has_manager),
     "cultists_maxed": Achievement("A Congregation of Madness", "Buy every Cultists upgrade",
-                                  lambda game, player: fully_upgraded(game, "cultists")),
+                                  lambda game, player: game.fully_upgraded("cultists")),
     "cosmic_unlocked": Achievement("Beyond the Veil of Stars", "Unlock Cosmic Energy",
                                    lambda game, player: game.resources["cosmic_energy"].is_unlocked),
     "cosmic_maxed": Achievement("The Colour Out of Space", "Buy every Cosmic Energy upgrade",
-                                lambda game, player: fully_upgraded(game, "cosmic_energy")),
+                                lambda game, player: game.fully_upgraded("cosmic_energy")),
     "goo_unlocked": Achievement("The Stars Are Right", "Unlock Great Old Ones",
                                 lambda game, player: game.resources["great_old_ones"].is_unlocked),
     "goo_manager": Achievement("Whispers of the Elder Priest", "Hire the Elder Priest",
                                lambda game, player: game.resources["great_old_ones"].has_manager),
     "all_managers": Achievement("A Choir of Mad Priests", "Hire every manager on one world",
-                                lambda game, player: all(resource.has_manager for resource in game.resources.values())),
+                                lambda game, player: game.all_managers_hired()),
     "endless": Achievement("The Feast Never Ends", "Enter Endless Mode", lambda game, player: game.endless),
     "sanity_million": Achievement("A Million Screaming Minds", "Hold 1,000,000 Sanity at once",
                                   lambda game, player: game.sanity >= 1_000_000),
@@ -109,25 +127,25 @@ ACHIEVEMENTS: Dict[str, Achievement] = {
     "total_50": devoured_count("The Daemon Sultan", 50),
     "all_names": Achievement("The Whole Pantheon Dreams", "Devour a world as each of the nine named Great Old Ones",
                              lambda game, player: set(GREAT_OLD_ONES) <= player.names),
-    "devour_quick": devoured_on("quick"),
+    "devour_quick": devoured_on("A Light Snack", "quick"),
     "quick_fast": devoured_within("Hounds of Tindalos", "quick", 20, "idle"),
     "quick_fast_clicker": devoured_within("The Hounds Are Loosed", "quick", 15, "clicker"),
     "quick_20": devoured_count("An Insatiable Appetite", 20, "quick"),
-    "devour_short": devoured_on("short"),
+    "devour_short": devoured_on("An Appetite Whetted", "short"),
     "short_fast": devoured_within("Up Before Dawn", "short", 80, "idle"),
     "short_fast_clicker": devoured_within("Roused by Drums", "short", 60, "clicker"),
     "short_10": devoured_count("Ten Restless Nights", 10, "short"),
     "short_streak": Achievement("A Recurring Dream", f"Devour 3 worlds in a row under one name on {DIFFICULTIES['short'].name}",
-                                lambda game, player: game.difficulty == "short" and game.worlds_destroyed >= 3, "short"),
-    "devour_recommended": devoured_on("recommended"),
+                                lambda game, player: game.difficulty == "short" and game.worlds_devoured >= 3, "short"),
+    "devour_recommended": devoured_on("The Dreamer Wakes", "recommended"),
     "recommended_fast": devoured_within("The Dreamer Stirs Early", "recommended", 5 * 60, "idle"),
     "recommended_fast_clicker": devoured_within("The Dreamer Thrashes", "recommended", 4 * 60, "clicker"),
     "recommended_5": devoured_count("A Feast of Worlds", 5, "recommended"),
-    "devour_long_haul": devoured_on("long_haul"),
+    "devour_long_haul": devoured_on("Strange Aeons", "long_haul"),
     "long_haul_fast": devoured_within("The Long Night Cut Short", "long_haul", 22 * 60, "idle"),
     "long_haul_fast_clicker": devoured_within("No Rest for the Dreamer", "long_haul", 18 * 60, "clicker"),
     "long_haul_3": devoured_count("The Shadow Out of Time", 3, "long_haul"),
-    "devour_eternal": devoured_on("eternal"),
+    "devour_eternal": devoured_on("That Is Not Dead Which Can Eternal Lie", "eternal"),
     "eternal_fast": devoured_within("Even Death Hurries", "eternal", 75 * 60, "idle"),
     "eternal_fast_clicker": devoured_within("Even Death Runs", "eternal", 60 * 60, "clicker"),
     "eternal_2": devoured_count("Even Death May Die", 2, "eternal"),
@@ -145,11 +163,11 @@ ACHIEVEMENT_GROUPS: Dict[str, Tuple[str, Dict[str, Achievement]]] = {
 def pending_achievements(game: Game, player: PlayerRecord) -> List[str]:
     """Achievements the game and player now qualify for that the player hasn't earned yet"""
     return [achievement_id for achievement_id, achievement in ACHIEVEMENTS.items()
-            if achievement_id not in player.earned and achievement.earned(game, player)]
+            if achievement_id not in player.achievements and achievement.earned(game, player)]
 
 
 def new_achievements(game: Game, player: PlayerRecord) -> List[str]:
     """Pending achievements, marked as earned"""
     new = pending_achievements(game, player)
-    player.earned.update(new)
+    player.achievements.update(new)
     return new

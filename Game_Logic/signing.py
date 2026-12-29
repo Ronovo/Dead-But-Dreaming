@@ -37,6 +37,6 @@ class Signer:
         data = {key: value for key, value in signed.items() if key != SIGNATURE}
         try:
             expected = self._signature(data)
-        except (TypeError, ValueError, RecursionError):
+        except (TypeError, ValueError, OverflowError, RecursionError):
             return None
         return data if hmac.compare_digest(signed[SIGNATURE], expected) else None

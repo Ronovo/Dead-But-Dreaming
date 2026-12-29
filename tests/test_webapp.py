@@ -1,38 +1,10 @@
-import json
-import time
-
 import pytest
 from ronovo_portfolio_auth.web_session import CHOICE_EXPIRED
 
 import accounts
 import webapp
-from achievements import ACHIEVEMENT_GROUPS, ACHIEVEMENTS, PlayerRecord
-from helpers import ANSWER, PASSWORD, new_game, play, register, signer, sync
-from main import DIFFICULTIES, MODES, Game, new_resources, world_cost
-from menu import GREAT_OLD_ONES
-from signing import Signer
-
-
-def almost_devoured(name="Dagon"):
-    """A signed quick world one upgrade short of being devoured, with the sanity to buy it."""
-    game = Game(name, difficulty="quick")
-    for resource in game.resources.values():
-        resource.is_unlocked = resource.has_manager = True
-    upgrades = list(game.upgrade_manager.upgrades.values())
-    for upgrade in upgrades[:-1]:
-        upgrade.purchased = True
-    game.sanity = upgrades[-1].cost
-    return signer.sign(game.save_game_state()), list(game.upgrade_manager.upgrades)[-1]
-
-
-def test_signatures_survive_the_browser_re_encoding_numbers():
-    key = Signer("key")
-    signed = key.sign({"sanity": 5.0, "big": 1e16, "flag": True, "name": "x"})
-    # JSON.stringify writes 5.0 as 5 and 1e16 as 10000000000000000.
-    from_browser = json.loads(json.dumps(signed).replace("5.0", "5").replace("1e+16", "10000000000000000"))
-    assert key.verify(from_browser) is not None
-    assert key.verify({**from_browser, "sanity": 6}) is None
-    assert key.verify({"sanity": 5}) is None
+from game import Game, world_cost
+from helpers import ANSWER, PASSWORD, almost_devoured, new_game, play, register, signer, sync
 
 
 def test_a_new_game_plays_and_comes_back_signed(client):
@@ -55,68 +27,6 @@ def test_an_edited_record_counts_as_empty(client):
     record = play(client, save).get_json()["record"]
     forged = {**record, "achievements": ["devour_eternal"]}
     assert "devour_eternal" not in play(client, save, forged).get_json()["record"]["achievements"]
-
-
-def test_only_the_first_actions_of_a_request_run(client, monkeypatch):
-    clicks = []
-    monkeypatch.setattr(Game, "click_resource", lambda self, target: clicks.append(target))
-    play(client, new_game(client), actions=[{"type": "resource", "target": "cultists"}] * 5000)
-    assert len(clicks) == webapp.MAX_ACTIONS_PER_REQUEST
-
-
-def test_a_save_from_the_future_is_clamped_to_now():
-    data = Game("x").save_game_state()
-    data["last_saved"] = time.time() + 10 ** 6
-    assert Game(load_data=data).last_saved <= time.time()
-
-
-def test_a_manager_keeps_producing_while_the_game_is_closed():
-    game = Game("x")
-    cultists = game.resources["cultists"]
-    cultists.has_manager = cultists.is_processing = True
-    game.advance(game.last_saved + 10 * cultists.production_time + 0.5)
-    assert game.sanity == 10 * game.production_rate(cultists)
-
-
-def test_a_hand_click_finishes_one_cycle_however_long_the_game_was_closed():
-    game = Game("x")
-    game.click_resource("cultists")
-    game.advance(game.last_saved + 3600)
-    assert game.sanity == game.production_rate(game.resources["cultists"])
-    assert not game.resources["cultists"].is_processing
-
-
-def test_harder_difficulties_cost_more_from_the_second_tier():
-    quick, eternal = Game("x", difficulty="quick"), Game("x", difficulty="eternal")
-    assert quick.resources["cultists"].unlock_cost == eternal.resources["cultists"].unlock_cost
-    assert quick.resources["ancient_tomes"].unlock_cost < eternal.resources["ancient_tomes"].unlock_cost
-    assert quick.upgrade_manager.upgrades["great_old_ones_prod_5x"].cost < \
-        eternal.upgrade_manager.upgrades["great_old_ones_prod_5x"].cost
-
-
-def test_next_upgrades_are_the_cheapest_speed_and_production_of_each_unlocked_resource():
-    game = Game("x")
-    assert [upgrade_id for upgrade_id, _ in game.next_upgrades()] == ["cultists_speed_2x", "cultists_prod_2x"]
-    game.upgrade_manager.upgrades["cultists_speed_2x"].purchased = True
-    game.resources["ancient_tomes"].is_unlocked = True
-    assert [upgrade_id for upgrade_id, _ in game.next_upgrades()] == [
-        "cultists_speed_3x", "cultists_prod_2x", "ancient_tomes_speed_2x", "ancient_tomes_prod_2x"]
-
-
-def test_buying_the_last_upgrade_devours_the_world_once():
-    save, last = almost_devoured()
-    game = Game(load_data=signer.verify(save))
-    game.buy_upgrade(last)
-    assert game.worlds_destroyed == 1
-    assert game.devoured_now == [(game.world_id, 1, "quick")]
-
-
-def test_a_new_world_is_only_begun_after_a_devour():
-    game = Game("x")
-    world_id = game.world_id
-    game.sanity = 50
-    game.reset_game()
-    assert (game.world_id, game.sanity) == (world_id, 50)
 
 
 def test_replaying_a_save_counts_its_devour_once(client):
@@ -147,18 +57,6 @@ def test_two_browsers_devours_add_up_on_the_account(client):
     assert len(merged["devours"]) == 2
 
 
-def test_the_copy_with_more_progress_wins_over_a_newer_one(client):
-    register(client)
-    save = signer.verify(new_game(client))
-    ahead = Game(load_data=save)
-    ahead.worlds_destroyed = 2
-    stale = Game(load_data=save)
-    stale.last_saved = time.time()
-    sync(client, signer.sign(ahead.save_game_state()))
-    reply = sync(client, signer.sign(stale.save_game_state()))
-    assert reply["saves"]["Azathoth"]["worlds_destroyed"] == 2
-
-
 def test_beginning_a_new_world_after_a_devour_reaches_the_account(client):
     register(client)
     save, last = almost_devoured()
@@ -167,15 +65,15 @@ def test_beginning_a_new_world_after_a_devour_reaches_the_account(client):
     reply = play(client, devoured, actions=[{"type": "reset"}]).get_json()
     stored = sync(client)["saves"]["Dagon"]
     assert stored["world_id"] == reply["save"]["world_id"] != devoured["world_id"]
-    assert stored["worlds_destroyed"] == 1
+    assert stored["worlds_devoured"] == 1
     assert sync(client, devoured)["saves"]["Dagon"]["world_id"] == stored["world_id"]
 
 
 def test_a_new_game_under_a_taken_name_overwrites_the_old_world(client):
     register(client)
     old = new_game(client, "Dagon")
-    ahead = Game(load_data=signer.verify(old))
-    ahead.worlds_destroyed = 3
+    ahead = Game.load(signer.verify(old))
+    ahead.worlds_devoured = 3
     sync(client, signer.sign(ahead.save_game_state()))
     new = new_game(client, "Dagon")
     reply = sync(client, new)
@@ -199,7 +97,7 @@ def test_a_deleted_world_stays_deleted(client):
 def test_deletes_keep_only_valid_ids_and_the_newest_few(client, monkeypatch):
     monkeypatch.setattr(accounts, "MAX_DELETED", 2)
     register(client)
-    sync(client, deleted=["x" * 900_000, "not-an-id"])
+    sync(client, deleted=["x" * 900_000, "not-an-id", "0" * 16 + "\n"])
     assert sync(client)["deleted"] == []
     ids = [f"{n:016x}" for n in range(3)]
     for world_id in ids:
@@ -260,28 +158,15 @@ def test_a_password_reset_needs_the_right_answer(client):
     assert client.post("/api/login", json={"username": "pilot", "password": "new-password"}).status_code == 200
 
 
-def test_resetting_an_unknown_username_says_there_is_no_account(client):
-    response = client.post("/api/reset-question", json={"username": "ghost"})
-    assert response.get_json()["error"] == "There is no account with that username."
-
-
 @pytest.mark.parametrize("url", ["/api/portfolio/link", "/api/portfolio/new"])
 def test_portfolio_choices_need_a_waiting_portfolio_login(client, url):
     response = client.post(url, json={"username": "pilot", "password": PASSWORD})
     assert response.get_json()["error"] == CHOICE_EXPIRED
 
 
-def test_every_difficulty_means_a_devour_on_each_one():
-    game = Game("Hastur", difficulty="eternal")
-    every = ACHIEVEMENTS["all_difficulties"].earned
-    world = "0" * 16
-    assert not every(game, PlayerRecord(earned={f"devour_{d}" for d in DIFFICULTIES}, devours={(world, 1, "eternal")}))
-    assert every(game, PlayerRecord(earned=set(), devours={(world, n, d) for n, d in enumerate(DIFFICULTIES, 1)}))
-
-
 def test_a_stale_browser_record_does_not_announce_what_the_account_already_holds(client):
     register(client)
-    game = Game(load_data=signer.verify(new_game(client)))
+    game = Game.load(signer.verify(new_game(client)))
     game.resources["cultists"].has_manager = True
     hired = signer.sign(game.save_game_state())
     first = play(client, hired, None).get_json()
@@ -317,40 +202,6 @@ def test_only_ticks_with_something_to_announce_or_store_read_the_account(client,
     assert len(reads) == 1
 
 
-def test_devouring_as_a_named_great_old_one_is_remembered(client):
-    save, last = almost_devoured("cthulhu")
-    reply = play(client, save, None, [{"type": "upgrade", "target": last}]).get_json()
-    assert reply["record"]["names"] == ["Cthulhu"]
-    save, last = almost_devoured("Azathoth")
-    reply = play(client, save, reply["record"], [{"type": "upgrade", "target": last}]).get_json()
-    assert reply["record"]["names"] == ["Cthulhu"]
-
-
-def test_the_whole_pantheon_needs_every_named_great_old_one():
-    pantheon = ACHIEVEMENTS["all_names"].earned
-    game = Game("Dagon", difficulty="quick")
-    assert not pantheon(game, PlayerRecord(earned=set(), devours=set(), names=set(GREAT_OLD_ONES[:-1])))
-    assert pantheon(game, PlayerRecord(earned=set(), devours=set(), names=set(GREAT_OLD_ONES)))
-
-
-def test_world_achievements_fire_on_their_state():
-    game = Game("x", difficulty="short")
-    earned = lambda key: ACHIEVEMENTS[key].earned(game, PlayerRecord(earned=set(), devours=set()))
-    assert not any(earned(key) for key in ("all_managers", "endless", "sanity_million", "short_streak", "quick_fast"))
-    for resource in game.resources.values():
-        resource.has_manager = True
-    game.sanity = 1_000_000
-    game.devoured_seconds = 19 * 60
-    game.endless = True
-    game.worlds_destroyed = 3
-    assert all(earned(key) for key in ("all_managers", "endless", "sanity_million", "short_streak"))
-    assert not earned("quick_fast")
-    game.difficulty = "quick"
-    assert earned("quick_fast")
-    game.devoured_seconds = 20 * 60
-    assert not earned("quick_fast")
-
-
 def test_a_new_game_carries_its_mode(client):
     assert new_game(client)["mode"] == "idle"
     response = client.post("/api/new-game", json={"name": "Azathoth", "difficulty": "quick", "mode": "clicker"})
@@ -361,32 +212,6 @@ def test_a_new_game_carries_its_mode(client):
     assert client.post("/api/new-game", json={"name": "Azathoth", "mode": "frantic"}).status_code == 400
 
 
-def test_timed_achievements_fire_in_their_own_mode_and_difficulty():
-    nothing = PlayerRecord(earned=set(), devours=set())
-    for difficulty in DIFFICULTIES:
-        for mode in MODES:
-            achievement = ACHIEVEMENTS[f"{difficulty}_fast" + ("_clicker" if mode == "clicker" else "")]
-            assert (achievement.difficulty, achievement.mode) == (difficulty, mode)
-            game = Game("x", difficulty=difficulty, mode=mode)
-            assert not achievement.earned(game, nothing)
-            game.devoured_seconds = 1.0
-            assert achievement.earned(game, nothing)
-            other = Game("x", difficulty=difficulty, mode="idle" if mode == "clicker" else "clicker")
-            other.devoured_seconds = 1.0
-            assert not achievement.earned(other, nothing)
-    assert ACHIEVEMENTS["quick_fast"].description == "Devour a world on Quick and Easy in under 20 minutes in Idle Mode"
-    assert ACHIEVEMENTS["short_fast_clicker"].description.endswith("in under 1 hour in Clicker Mode")
-    assert ACHIEVEMENTS["recommended_fast"].description.endswith("in under 5 hours in Idle Mode")
-
-
-def test_achievements_are_grouped_by_difficulty():
-    assert list(ACHIEVEMENT_GROUPS) == ["all", *DIFFICULTIES]
-    assert sum(len(members) for _, members in ACHIEVEMENT_GROUPS.values()) == len(ACHIEVEMENTS) == 35
-    assert ACHIEVEMENT_GROUPS["short"][0] == "Short Dream"
-    assert "devour_short" in ACHIEVEMENT_GROUPS["short"][1]
-    assert "total_10" in ACHIEVEMENT_GROUPS["all"][1]
-
-
 def test_stats_need_a_login(client):
     assert client.get("/api/stats").status_code == 401
 
@@ -395,7 +220,7 @@ def test_stats_add_up_lifetime_sanity_by_difficulty(client):
     register(client)
     assert client.get("/api/stats").get_json() == {"rows": [], "total": {"sanity": 0, "worlds": 0}}
     # A world in progress: 7 held, Ancient Tomes unlocked for 30, the Cult Leader hired for 10
-    game = Game(load_data=signer.verify(new_game(client, "Hydra", "recommended")))
+    game = Game.load(signer.verify(new_game(client, "Hydra", "recommended")))
     game.sanity = 7
     game.resources["ancient_tomes"].is_unlocked = True
     game.resources["cultists"].has_manager = True
@@ -413,9 +238,3 @@ def test_stats_add_up_lifetime_sanity_by_difficulty(client):
                  {"difficulty": "Recommended", "sanity": 47, "worlds": 0}],
         "total": {"sanity": quick + 47, "worlds": 2},
     }
-
-
-def test_every_resource_has_a_full_set_of_upgrades():
-    upgrades = Game("x").upgrade_manager
-    assert {upgrade.resource for upgrade in upgrades.upgrades.values()} == set(new_resources())
-    assert upgrades.upgrades["star_spawn_speed_3x"].description == "3x Speed for Star Spawn"

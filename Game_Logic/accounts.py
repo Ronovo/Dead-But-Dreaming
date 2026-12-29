@@ -2,9 +2,12 @@ import json
 import sqlite3
 import time
 from contextlib import contextmanager
-from typing import Callable, Dict, Iterable, Tuple
+from typing import Dict, List
 
 from ronovo_portfolio_auth import accounts
+
+from achievements import PlayerRecord
+from game import Game, is_world_id, kept_copy
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS saves (
@@ -22,13 +25,7 @@ CREATE TABLE IF NOT EXISTS deleted_worlds (
 );
 CREATE TABLE IF NOT EXISTS records (
     user_id INTEGER PRIMARY KEY REFERENCES users(id),
-    achievements TEXT NOT NULL,
-    devours TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS devoured_as (
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    name TEXT NOT NULL,
-    PRIMARY KEY (user_id, name)
+    data TEXT NOT NULL
 );
 """
 
@@ -37,8 +34,6 @@ CREATE TABLE IF NOT EXISTS devoured_as (
 # MAX_DELETED deleted worlds are remembered.
 MAX_SAVES = 50
 MAX_DELETED = 200
-
-Devour = Tuple[str, int, str]
 
 
 def _forget(db, user_id: int, world_id: str):
@@ -50,6 +45,11 @@ def _forget(db, user_id: int, world_id: str):
     db.execute("""DELETE FROM deleted_worlds WHERE user_id = ? AND world_id NOT IN (
                       SELECT world_id FROM deleted_worlds WHERE user_id = ? ORDER BY deleted_at DESC LIMIT ?)""",
                (user_id, user_id, MAX_DELETED))
+
+
+def _record(db, user_id: int) -> PlayerRecord:
+    row = db.execute("SELECT data FROM records WHERE user_id = ?", (user_id,)).fetchone()
+    return PlayerRecord.from_dict(json.loads(row[0]) if row else None)
 
 
 class Accounts(accounts.Accounts):
@@ -77,75 +77,57 @@ class Accounts(accounts.Accounts):
         finally:
             db.close()
 
-    def store_save(self, user_id: int, save: Dict, rank: Callable[[Dict], tuple], started: Callable[[Dict], float]):
-        """Keeps whichever copy of a world ranks higher. A different world under a stored world's name replaces it
-        when it began later, and whichever world loses is deleted. Deleted worlds stay deleted, and a new name is
-        refused once the account holds MAX_SAVES."""
-        world_id, name = save["world_id"], save["player_name"]
+    def store_save(self, user_id: int, game: Game):
+        """Keeps whichever copy of a world kept_copy picks, and deletes the world that loses. Deleted worlds stay
+        deleted, and a new name is refused once the account holds MAX_SAVES."""
         with self._write() as db:
             if db.execute("SELECT 1 FROM deleted_worlds WHERE user_id = ? AND world_id = ?",
-                          (user_id, world_id)).fetchone():
+                          (user_id, game.world_id)).fetchone():
                 return
-            stored = db.execute("SELECT data FROM saves WHERE user_id = ? AND name = ?", (user_id, name)).fetchone()
+            stored = db.execute("SELECT data FROM saves WHERE user_id = ? AND name = ?",
+                                (user_id, game.player_name)).fetchone()
             if stored is None:
                 if db.execute("SELECT COUNT(*) FROM saves WHERE user_id = ?", (user_id,)).fetchone()[0] >= MAX_SAVES:
                     return
             else:
-                stored = json.loads(stored[0])
-                if stored["world_id"] == world_id:
-                    if rank(stored) > rank(save):
-                        return
-                elif started(stored) > started(save):
-                    _forget(db, user_id, world_id)
+                kept, forgotten = kept_copy(Game.load(json.loads(stored[0])), game)
+                if forgotten is not None:
+                    _forget(db, user_id, forgotten)
+                if kept is not game:
                     return
-                else:
-                    _forget(db, user_id, stored["world_id"])
             db.execute(
                 """INSERT INTO saves (user_id, name, world_id, data) VALUES (?, ?, ?, ?)
                    ON CONFLICT (user_id, name) DO UPDATE SET world_id = excluded.world_id, data = excluded.data""",
-                (user_id, name, world_id, json.dumps(save)),
+                (user_id, game.player_name, game.world_id, json.dumps(game.save_game_state())),
             )
 
-    def delete_worlds(self, user_id: int, world_ids: Iterable[str]):
+    def delete_worlds(self, user_id: int, world_ids: List):
+        """Deletes the worlds a browser says it deleted: the first MAX_DELETED it lists, skipping anything that
+        isn't a world id."""
         with self._write() as db:
-            for world_id in world_ids:
-                _forget(db, user_id, world_id)
+            for world_id in world_ids[:MAX_DELETED]:
+                if is_world_id(world_id):
+                    _forget(db, user_id, world_id)
 
-    def store_record(self, user_id: int, achievements: Iterable[str], devours: Iterable[Devour], names: Iterable[str]):
-        """Combines achievements, devours and names devoured as with the account's. A devour is counted once
-        however many browsers report it."""
+    def store_record(self, user_id: int, record: PlayerRecord):
+        """Combines a record with the account's. A devour is counted once however many browsers report it."""
         with self._write() as db:
-            current = self._record(db, user_id)
-            merged_achievements = sorted(set(current["achievements"]) | set(achievements))
-            merged_devours = sorted(set(current["devours"]) | set(devours))
-            if merged_achievements != current["achievements"] or merged_devours != current["devours"]:
-                db.execute(
-                    """INSERT INTO records (user_id, achievements, devours) VALUES (?, ?, ?)
-                       ON CONFLICT (user_id) DO UPDATE SET achievements = excluded.achievements,
-                       devours = excluded.devours""",
-                    (user_id, json.dumps(merged_achievements), json.dumps(merged_devours)),
-                )
-            db.executemany("INSERT INTO devoured_as (user_id, name) VALUES (?, ?)",
-                           [(user_id, name) for name in set(names) - set(current["names"])])
+            merged = _record(db, user_id)
+            merged.merge(record)
+            db.execute(
+                """INSERT INTO records (user_id, data) VALUES (?, ?)
+                   ON CONFLICT (user_id) DO UPDATE SET data = excluded.data""",
+                (user_id, json.dumps(merged.to_dict())),
+            )
 
-    def record(self, user_id: int) -> Dict:
+    def record(self, user_id: int) -> PlayerRecord:
         with self._connect() as db:
-            return self._record(db, user_id)
-
-    @staticmethod
-    def _record(db, user_id: int) -> Dict:
-        record = db.execute("SELECT achievements, devours FROM records WHERE user_id = ?", (user_id,)).fetchone()
-        names = db.execute("SELECT name FROM devoured_as WHERE user_id = ?", (user_id,)).fetchall()
-        return {
-            "achievements": sorted(json.loads(record[0])) if record else [],
-            "devours": sorted(tuple(devour) for devour in json.loads(record[1])) if record else [],
-            "names": sorted(name for name, in names),
-        }
+            return _record(db, user_id)
 
     def load(self, user_id: int) -> Dict:
         with self._connect() as db:
             saves = db.execute("SELECT name, data FROM saves WHERE user_id = ?", (user_id,)).fetchall()
             deleted = db.execute("SELECT world_id FROM deleted_worlds WHERE user_id = ?", (user_id,)).fetchall()
-            record = self._record(db, user_id)
+            record = _record(db, user_id)
         return {"saves": {name: json.loads(data) for name, data in saves},
-                "deleted": sorted(world_id for world_id, in deleted), **record}
+                "deleted": sorted(world_id for world_id, in deleted), "record": record}

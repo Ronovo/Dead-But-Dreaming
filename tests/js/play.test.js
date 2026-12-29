@@ -2,57 +2,19 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  OWNERS_KEY, RECORD_KEY, SAVE_PREFIX, STYLE_KEY, blockStorage, emptyAccount, record, save,
+} from './helpers.js';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const TEMPLATE = readFileSync(join(ROOT, 'Game_Logic', 'templates', 'index.html'), 'utf8');
-const SAVE_PREFIX = 'dead-but-dreaming:save:';
-const URLS = {
-  api_random_name: '/api/random-name', api_new_game: '/api/new-game', api_play: '/api/play', api_account: '/api/account',
-  api_register: '/api/register', api_login: '/api/login', api_logout: '/api/logout', api_sync: '/api/sync',
-  api_reset_question: '/api/reset-question', api_reset_password: '/api/reset-password', sso_login: '/sso/login',
-  api_portfolio_link: '/api/portfolio/link', api_portfolio_new: '/api/portfolio/new', api_stats: '/api/stats',
-};
-const STYLES = ['Cthulhu', 'Dagon'];
-const DIFFICULTIES = [['quick', 'Quick and Easy'], ['recommended', 'Recommended'], ['eternal', 'Eternal']];
-const MODES = [['idle', 'Idle Mode'], ['clicker', 'Clicker Mode']];
-const GROUPS = [['all', 'All'], ['quick', 'Quick and Easy']];
-// Ids ending in _clicker are Clicker Mode achievements, like the real ones
-const ACHIEVEMENTS = { all: ['cult_leader', 'goo_manager'], quick: ['devour_quick', 'quick_fast_clicker'] };
+// The page and view as the server sends them. pytest fails when these files fall behind the server.
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
+const fixture = (name) => readFileSync(join(FIXTURES, name), 'utf8');
+const PAGE = fixture('page.html');
+const PORTFOLIO_PAGE = fixture('page-portfolio.html');
+const VIEW = JSON.parse(fixture('view.json'));
 
-/* The page the way Flask renders it. Any Jinja left over means the template changed under these tests. */
 function page({ portfolio = false } = {}) {
-  const loop = (html, header, items, fill) => html.replace(
-    new RegExp(`{% for ${header} %}([\\s\\S]*?){% endfor %}`), (_, item) => items.map((entry) => fill(item, entry)).join(''));
-  let html = TEMPLATE.slice(TEMPLATE.indexOf('<body'), TEMPLATE.indexOf('</body>') + 7)
-    .replace(/{{ url_for\('(\w+)'\) }}/g, (_, endpoint) => URLS[endpoint])
-    .replace(/{%- if portfolio %}([\s\S]*?){% endif %}/, (_, attributes) =>
-      (portfolio ? attributes.replace('{{ portfolio_url }}', 'http://portfolio.test') : ''))
-    .replace('{{ max_name_length }}', '20').replace('{{ username_rule }}', 'Username rule.')
-    .replaceAll('{{ password_rule }}', 'Password rule');
-  html = loop(html, 'name in great_old_ones', STYLES,
-    (item, name) => item.replace('{{ name|lower }}', name.toLowerCase()).replace('{{ name }}', name));
-  html = loop(html, 'question in questions', ['Pet?'], (item, question) => item.replace('{{ question }}', question));
-  html = loop(html, 'key, difficulty in difficulties.items\\(\\)', DIFFICULTIES, (item, [key, name]) => item
-    .replace('{{ key }}', key).replace('{% if key == default_difficulty %} selected{% endif %}',
-      key === 'recommended' ? ' selected' : '').replace('{{ difficulty.name }} ({{ difficulty.estimate }})', name));
-  // The groups loop holds the achievements loop, so that one is marked first and filled per group. The groups
-  // loop appears twice: the filter buttons and the groups themselves.
-  html = html.replace(/{% for id, achievement in members\.items\(\) %}([\s\S]*?){% endfor %}/, '__ITEMS__$1__END__');
-  const group = (item, [key, title]) => item
-    .replace(/__ITEMS__([\s\S]*?)__END__/, (_, entry) => ACHIEVEMENTS[key].map((id) => entry
-      .replace('{{ id }}', id).replace('{{ achievement.name }}', id).replace('{{ achievement.description }}', '')
-      .replace("{{ achievement.mode or '' }}", id.endsWith('_clicker') ? 'clicker' : '')).join(''))
-    .replaceAll('{{ key }}', key).replaceAll('{{ title }}', title);
-  // The modes loop appears twice too: the achievements mode filter and the New Game cards.
-  const mode = (item, [key, name]) => item
-    .replace('{{ key }}', key).replace('{% if key == default_mode %} checked{% endif %}', key === 'idle' ? ' checked' : '')
-    .replace('{{ mode.name }}', name).replace('{{ mode.reason }}', `${name} reason`);
-  html = loop(html, 'key, mode in modes.items\\(\\)', MODES, mode);
-  html = loop(html, 'key, mode in modes.items\\(\\)', MODES, mode);
-  html = loop(html, 'key, \\(title, members\\) in groups.items\\(\\)', GROUPS, group);
-  html = loop(html, 'key, \\(title, members\\) in groups.items\\(\\)', GROUPS, group);
-  if (/{{|{%/.test(html)) throw new Error(`Template tags the tests don't fill: ${html.match(/{[{%][^}]*[}%]}/)[0]}`);
-  const body = new DOMParser().parseFromString(`<html>${html}</html>`, 'text/html').body;
+  const body = new DOMParser().parseFromString(portfolio ? PORTFOLIO_PAGE : PAGE, 'text/html').body;
   document.documentElement.replaceChild(document.importNode(body, true), document.body);
 }
 
@@ -67,8 +29,7 @@ function resource(key, overrides = {}) {
 }
 
 function upgrade(id, type, resourceKey, cost, affordable = false) {
-  return { id, name: id, description: `${type} for ${resourceKey}`, type, resource: resourceKey, resource_name: resourceKey,
-    cost, affordable };
+  return { id, name: id, description: `${type} for ${resourceKey}`, type, resource: resourceKey, cost, affordable };
 }
 
 function view(overrides = {}) {
@@ -82,13 +43,12 @@ function view(overrides = {}) {
   };
 }
 
-const save = (name = 'Dagon', world = 'a') => ({ player_name: name, world_id: world.repeat(16), signature: 'signed' });
-// Signed by the server over its contents, so two records with the same contents share a signature
-const record = (achievements = []) => ({ achievements, devours: [], names: [], signature: `signed ${achievements.join()}` });
-
 function played(overrides = {}, extra = {}) {
   return { save: save(), view: view(overrides), new_achievements: [], record: record(), ...extra };
 }
+
+const NEW_GAME = { 'POST /api/new-game': { save: save() }, 'POST /api/play': played() };
+const EMPTY_ACCOUNT = { 'POST /api/sync': emptyAccount() };
 
 const listeners = [];
 let server;
@@ -107,7 +67,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const [target, type, listener, options] of listeners.splice(0)) target.removeEventListener(type, listener, options);
+  for (const [target, type, listener, options] of listeners.splice(0)) {
+    target.removeEventListener(type, listener, options);
+  }
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -120,7 +82,9 @@ function fakeServer(routes) {
     const body = options.body === undefined ? undefined : JSON.parse(options.body);
     calls.push({ method, url, body });
     const handler = routes[`${method} ${url}`];
-    if (!handler) return reply(404, { error: `${url} is not faked` });
+    if (!handler) {
+      return reply(404, { error: `${url} is not faked` });
+    }
     const result = typeof handler === 'function' ? await handler(body) : handler;
     return typeof result?.json === 'function' ? result : reply(200, result);
   });
@@ -156,6 +120,11 @@ async function submit(form) {
   await flush();
 }
 
+function choose(id, value) {
+  $(id).value = value;
+  $(id).dispatchEvent(new Event('change'));
+}
+
 async function startNewGame(name = 'Dagon') {
   await click($('new-game'));
   $('name-input').value = name;
@@ -164,7 +133,7 @@ async function startNewGame(name = 'Dagon') {
 
 describe('menus', () => {
   it('starts a new game under a name and difficulty', async () => {
-    await boot({ routes: { 'POST /api/new-game': { save: save() }, 'POST /api/play': played() } });
+    await boot({ routes: NEW_GAME });
     expect(shown()).toEqual(['main-menu']);
     await startNewGame();
     expect(posted('/api/new-game')[0].body).toEqual({ name: 'Dagon', difficulty: 'recommended', mode: 'idle' });
@@ -176,8 +145,16 @@ describe('menus', () => {
     expect(stored(`${SAVE_PREFIX}Dagon`)).toEqual(save());
   });
 
+  it('gives a world not named after a Great Old One the Cthulhu style', async () => {
+    await boot({ stored: { [STYLE_KEY]: 'dagon' },
+      routes: { 'POST /api/new-game': { save: save('Wilbur') }, 'POST /api/play': played() } });
+    expect(document.documentElement.dataset.style).toBe('dagon');
+    await startNewGame('Wilbur');
+    expect(document.documentElement.dataset.style).toBe('cthulhu');
+  });
+
   it('offers a way back to the main menu from every other screen', async () => {
-    await boot({ routes: { 'POST /api/new-game': { save: save() }, 'POST /api/play': played() } });
+    await boot({ routes: NEW_GAME });
     expect($('main-menu-button').hidden).toBe(true);
     await click($('show-achievements'));
     expect($('main-menu-button').hidden).toBe(false);
@@ -195,7 +172,7 @@ describe('menus', () => {
   });
 
   it('starts a Clicker Mode world when that card is picked', async () => {
-    await boot({ routes: { 'POST /api/new-game': { save: save() }, 'POST /api/play': played() } });
+    await boot({ routes: NEW_GAME });
     await click($('new-game'));
     expect(document.querySelector('input[name="mode"]:checked').value).toBe('idle');
     document.querySelector('input[name="mode"][value="clicker"]').checked = true;
@@ -254,25 +231,22 @@ describe('menus', () => {
     await click(document.querySelectorAll('.delete-button')[1]);
     await click($('confirm-yes'));
     expect(rows()).toEqual(['Broken']);
-    expect(stored('dead-but-dreaming:pending-deletes')).toEqual(['a'.repeat(16)]);
     await click(document.querySelector('.delete-button'));
     await click($('confirm-yes'));
     expect($('no-saves').hidden).toBe(false);
-    expect(stored('dead-but-dreaming:pending-deletes')).toEqual(['a'.repeat(16)]);
   });
 
   it('keeps and restores the chosen style', async () => {
-    await boot({ stored: { 'dead-but-dreaming:style': 'dagon' } });
+    await boot({ stored: { [STYLE_KEY]: 'dagon' } });
     expect($('style-picker').value).toBe('dagon');
-    $('style-picker').value = 'cthulhu';
-    $('style-picker').dispatchEvent(new Event('change'));
-    expect(localStorage.getItem('dead-but-dreaming:style')).toBe('cthulhu');
-    await boot({ stored: { 'dead-but-dreaming:style': 'not-a-style' } });
+    choose('style-picker', 'cthulhu');
+    expect(localStorage.getItem(STYLE_KEY)).toBe('cthulhu');
+    await boot({ stored: { [STYLE_KEY]: 'not-a-style' } });
     expect(document.documentElement.dataset.style).not.toBe('not-a-style');
   });
 
   it('marks earned achievements and goes back to the menu', async () => {
-    await boot({ stored: { 'dead-but-dreaming:record': record(['goo_manager']) } });
+    await boot({ stored: { [RECORD_KEY]: record(['goo_manager']) } });
     await click($('show-achievements'));
     const earned = [...document.querySelectorAll('[data-achievement].earned')].map((item) => item.dataset.achievement);
     expect(earned).toEqual(['goo_manager']);
@@ -282,23 +256,23 @@ describe('menus', () => {
   });
 
   it('filters achievements by difficulty and by whether they are earned', async () => {
-    await boot({ stored: { 'dead-but-dreaming:record': record(['goo_manager']) } });
+    await boot({ stored: { [RECORD_KEY]: record(['goo_manager']) } });
     await click($('show-achievements'));
     const visible = () => [...document.querySelectorAll('.achievement')].filter((item) => !item.hidden)
       .map((item) => item.dataset.achievement);
     const groups = () => [...document.querySelectorAll('.achievement-group')].filter((group) => !group.hidden)
       .map((group) => group.dataset.group);
     const count = (key) => document.querySelector(`.achievement-group[data-group="${key}"] .group-count`).textContent;
-    const choose = (id, value) => {
-      $(id).value = value;
-      $(id).dispatchEvent(new Event('change'));
-    };
-    expect(visible()).toEqual(['cult_leader', 'goo_manager', 'devour_quick', 'quick_fast_clicker']);
-    expect([count('all'), count('quick')]).toEqual(['1 / 2', '0 / 2']);
+    const within = (key) => [...document.querySelectorAll(`.achievement-group[data-group="${key}"] .achievement`)]
+      .map((item) => item.dataset.achievement);
+    const every = [...document.querySelectorAll('.achievement')].map((item) => item.dataset.achievement);
+    expect(visible()).toEqual(every);
+    expect([count('all'), count('quick')]).toEqual([`1 / ${within('all').length}`, `0 / ${within('quick').length}`]);
     const quick = document.querySelector('.filter-button[data-group="quick"]');
     await click(quick);
     expect(quick.getAttribute('aria-pressed')).toBe('true');
     expect(groups()).toEqual(['quick']);
+    expect(visible()).toEqual(within('quick'));
     choose('state-filter', 'earned');
     expect(visible()).toEqual([]);
     expect($('no-achievements').hidden).toBe(false);
@@ -307,27 +281,22 @@ describe('menus', () => {
     expect(visible()).toEqual(['goo_manager']);
     expect(groups()).toEqual(['all']);
     choose('state-filter', 'locked');
-    expect(visible()).toEqual(['cult_leader', 'devour_quick', 'quick_fast_clicker']);
+    expect(visible()).toEqual(every.filter((id) => id !== 'goo_manager'));
     expect($('no-achievements').hidden).toBe(true);
     choose('mode-filter', 'idle');
-    expect(visible()).toEqual(['cult_leader', 'devour_quick']);
+    expect(visible()).toEqual(expect.arrayContaining(['cult_leader', 'quick_fast']));
+    expect(visible()).not.toContain('quick_fast_clicker');
     choose('mode-filter', 'clicker');
-    expect(visible()).toEqual(['cult_leader', 'devour_quick', 'quick_fast_clicker']);
+    expect(visible()).toEqual(expect.arrayContaining(['cult_leader', 'quick_fast_clicker']));
+    expect(visible()).not.toContain('quick_fast');
     choose('state-filter', '');
     choose('mode-filter', '');
-    expect(visible()).toEqual(['cult_leader', 'goo_manager', 'devour_quick', 'quick_fast_clicker']);
+    expect(visible()).toEqual(every);
   });
 
   it('runs without storage when the browser blocks it', async () => {
-    for (const method of ['getItem', 'setItem', 'removeItem']) {
-      vi.spyOn(Storage.prototype, method).mockImplementation(() => { throw new Error('blocked'); });
-    }
-    vi.spyOn(Object, 'keys').mockImplementation(function keys(value) {
-      if (value === localStorage) throw new Error('blocked');
-      return Reflect.apply(Object.getOwnPropertyNames, null, [value]).filter((key) =>
-        Object.getOwnPropertyDescriptor(value, key).enumerable);
-    });
-    await boot({ routes: { 'POST /api/new-game': { save: save() }, 'POST /api/play': played() } });
+    blockStorage();
+    await boot({ routes: NEW_GAME });
     await click($('load-game'));
     expect($('no-saves').hidden).toBe(false);
     await click(document.querySelector('#load-list .back'));
@@ -338,7 +307,7 @@ describe('menus', () => {
 
 describe('accounts', () => {
   const login = { 'POST /api/login': { username: 'pilot' },
-    'POST /api/sync': { saves: {}, deleted: [], record: record() } };
+    ...EMPTY_ACCOUNT };
 
   it('logs in, syncs and returns to where the player was', async () => {
     await boot({ routes: login });
@@ -374,50 +343,40 @@ describe('accounts', () => {
 
   it('registers with a security question', async () => {
     await boot({ routes: { 'POST /api/register': { username: 'pilot' },
-      'POST /api/sync': { saves: {}, deleted: [], record: record() } } });
+      ...EMPTY_ACCOUNT } });
     await click($('login-button'));
     $('login-username').value = 'pilot';
     $('login-password').value = 'longpassword';
-    $('login-question').value = 'Pet?';
+    const question = $('login-question').options[1].value;
+    $('login-question').value = question;
     $('login-answer').value = 'Rex';
     await click($('register'));
-    expect(posted('/api/register')[0].body).toEqual({ username: 'pilot', password: 'longpassword', question: 'Pet?',
+    expect(posted('/api/register')[0].body).toEqual({ username: 'pilot', password: 'longpassword', question,
       answer: 'Rex' });
     expect($('login-answer').value).toBe('');
   });
 
   it('logs out', async () => {
     await boot({ routes: { 'GET /api/account': { username: 'pilot' }, 'POST /api/logout': { username: null },
-      'POST /api/sync': { saves: {}, deleted: [], record: record() } } });
+      ...EMPTY_ACCOUNT } });
     expect($('account-name').textContent).toBe('pilot');
     await click($('logout-button'));
     expect($('account-name').hidden).toBe(true);
     expect($('login-button').hidden).toBe(false);
   });
 
-  it('merges saves with the account, keeping other accounts out', async () => {
-    const remote = save('Hastur', 'c');
+  it('shows the saves and achievements the account brings', async () => {
     await boot({
-      stored: {
-        [`${SAVE_PREFIX}Mine`]: save('Mine', 'b'), [`${SAVE_PREFIX}Theirs`]: save('Theirs', 'd'),
-        [`${SAVE_PREFIX}Gone`]: save('Gone', 'e'), [`${SAVE_PREFIX}Unreadable`]: '{',
-        'dead-but-dreaming:save-owners': { Theirs: 'someone-else', Mine: 'pilot' },
-        'dead-but-dreaming:record': record(['cult_leader']), 'dead-but-dreaming:record-owner': 'someone-else',
-        'dead-but-dreaming:pending-deletes': ['f'.repeat(16)],
-      },
+      stored: { [`${SAVE_PREFIX}Mine`]: save('Mine', 'b') },
       routes: { 'GET /api/account': { username: 'pilot' },
-        'POST /api/sync': { saves: { Hastur: remote }, deleted: ['e'.repeat(16)], record: record(['goo_manager']) } },
+        'POST /api/sync': { saves: { Hastur: save('Hastur', 'c') }, deleted: [], record: record(['goo_manager']) } },
     });
-    const [sent] = posted('/api/sync');
-    expect(Object.keys(sent.body.saves).sort()).toEqual(['Gone', 'Mine']);
-    expect(sent.body.record).toBeNull();
-    expect(sent.body.deleted).toEqual(['f'.repeat(16)]);
-    expect(localStorage.getItem(`${SAVE_PREFIX}Theirs`)).toBeNull();
-    expect(localStorage.getItem(`${SAVE_PREFIX}Gone`)).toBeNull();
-    expect(stored(`${SAVE_PREFIX}Hastur`)).toEqual(remote);
-    expect(stored('dead-but-dreaming:save-owners')).toEqual({ Mine: 'pilot', Hastur: 'pilot' });
-    expect(stored('dead-but-dreaming:record')).toEqual(record(['goo_manager']));
-    expect(stored('dead-but-dreaming:pending-deletes')).toEqual([]);
+    expect(posted('/api/sync')[0].body).toEqual({ saves: { Mine: save('Mine', 'b') }, deleted: [], record: null });
+    await click($('load-game'));
+    expect([...document.querySelectorAll('.save-row .menu-button')].map((b) => b.textContent)).toEqual(['Hastur', 'Mine']);
+    await click($('footer-achievements'));
+    const earned = [...document.querySelectorAll('[data-achievement].earned')].map((item) => item.dataset.achievement);
+    expect(earned).toEqual(['goo_manager']);
   });
 
   it('deleting a save while logged in tells the account', async () => {
@@ -481,7 +440,7 @@ describe('accounts', () => {
   it('links a first portfolio login to an account, or makes one, or cancels', async () => {
     let tries = 0;
     const pending = { 'GET /api/account': { username: null, portfolio_pending: { username: 'Gambler' } },
-      'POST /api/sync': { saves: {}, deleted: [], record: record() } };
+      ...EMPTY_ACCOUNT };
     await boot({ portfolio: true, routes: { ...pending, 'POST /api/portfolio/link': () => {
       tries += 1;
       return tries === 1 ? reply(400, { error: 'Wrong username or password.' }) : { username: 'pilot' };
@@ -517,6 +476,52 @@ describe('accounts', () => {
     expect(location.search).toBe('');
   });
 
+  it('returns to the ending screen, not the board, when a login is abandoned there', async () => {
+    await boot({ routes: { ...NEW_GAME, 'POST /api/play': played({ ending: true, upgrades: [] }) } });
+    await startNewGame();
+    expect(shown()).toEqual(['ending']);
+    await click($('login-button'));
+    await click($('login-back'));
+    expect(shown()).toEqual(['ending']);
+  });
+
+  it("stops a game on another account's world when someone else logs in", async () => {
+    await boot({
+      stored: { [`${SAVE_PREFIX}Dagon`]: save(), [OWNERS_KEY]: { Dagon: 'alice' } },
+      routes: { 'POST /api/play': played(), 'POST /api/login': { username: 'bob' }, ...EMPTY_ACCOUNT },
+    });
+    await click($('load-game'));
+    await click(document.querySelector('.save-row .menu-button'));
+    await click($('login-button'));
+    await submit($('login-form'));
+    expect(shown()).toEqual(['main-menu']);
+    const ticks = posted('/api/play').length;
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(posted('/api/play')).toHaveLength(ticks);
+    expect(localStorage.getItem(`${SAVE_PREFIX}Dagon`)).toBeNull();
+  });
+
+  it("goes on from the account's copy of the world being played after a login", async () => {
+    const further = { ...save(), signature: 'further along' };
+    await boot({ routes: { ...NEW_GAME, 'POST /api/login': { username: 'pilot' },
+      'POST /api/sync': { ...emptyAccount(), saves: { Dagon: further } } } });
+    await startNewGame();
+    await click($('login-button'));
+    await submit($('login-form'));
+    expect(shown()).toEqual(['game']);
+    expect(posted('/api/play').at(-1).body.save).toEqual(further);
+  });
+
+  it('keeps a game going through a login when the browser keeps nothing', async () => {
+    blockStorage();
+    await boot({ routes: { ...NEW_GAME, 'POST /api/login': { username: 'pilot' }, ...EMPTY_ACCOUNT } });
+    await startNewGame();
+    await click($('login-button'));
+    await submit($('login-form'));
+    expect(shown()).toEqual(['game']);
+    expect(posted('/api/play').at(-1).body.save).toEqual(save());
+  });
+
   it('notes when the account check fails', async () => {
     await boot({ routes: { 'GET /api/account': reply(500, {}) } });
     expect(console.error).toHaveBeenCalled();
@@ -526,9 +531,16 @@ describe('accounts', () => {
 
 describe('the game', () => {
   async function play(routes = {}, stored = {}) {
-    await boot({ routes: { 'POST /api/new-game': { save: save() }, 'POST /api/play': played(), ...routes }, stored });
+    await boot({ routes: { ...NEW_GAME, ...routes }, stored });
     await startNewGame();
   }
+
+  it('is drawn in these tests from the fields the server sends', () => {
+    const fields = (value) => Object.keys(value).sort();
+    expect(fields(view())).toEqual(fields(VIEW));
+    expect(fields(resource('cultists'))).toEqual(fields(VIEW.resources[0]));
+    expect(fields(upgrade('cultists_speed_2x', 'speed', 'cultists', 50))).toEqual(fields(VIEW.upgrades[0]));
+  });
 
   it('sends clicks with the save and draws the resources', async () => {
     await play({ 'POST /api/play': played({ resources: [
@@ -573,7 +585,7 @@ describe('the game', () => {
 
   it('asks the account to back up every 30 seconds while logged in', async () => {
     await play({ 'GET /api/account': { username: 'pilot' },
-      'POST /api/sync': { saves: {}, deleted: [], record: record() } });
+      ...EMPTY_ACCOUNT });
     expect(posted('/api/play').at(-1).body.backup).toBe(false);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(posted('/api/play').some((call) => call.body.backup)).toBe(true);
@@ -614,23 +626,19 @@ describe('the game', () => {
     expect(document.querySelector('.upgrade-button').className).toBe('upgrade-button affordable');
     expect([...$('resource-filter').options].map((o) => o.value)).toEqual(['', 'cultists', 'tomes']);
 
-    const filter = (id, value) => {
-      $(id).value = value;
-      $(id).dispatchEvent(new Event('change'));
-    };
-    filter('type-filter', 'production');
+    choose('type-filter', 'production');
     expect(names()).toEqual(['tomes_prod_2x']);
     expect($('speed-upgrades').hidden).toBe(true);
-    filter('resource-filter', 'cultists');
+    choose('resource-filter', 'cultists');
     expect(names()).toEqual([]);
     expect($('no-upgrades').hidden).toBe(false);
-    filter('type-filter', '');
+    choose('type-filter', '');
     const kept = document.querySelector('.upgrade-button');
     current = played({ upgrades: current.view.upgrades, resources: [resource('cultists', { unlocked: true })] });
     await vi.advanceTimersByTimeAsync(250);
     expect($('resource-filter').value).toBe('cultists');
     expect(document.querySelector('.upgrade-button')).toBe(kept);
-    filter('resource-filter', 'tomes');
+    choose('resource-filter', 'tomes');
     current = played({ upgrades: current.view.upgrades, resources: [resource('cultists', { unlocked: true }),
       resource('stars', { unlocked: true })] });
     await vi.advanceTimersByTimeAsync(250);
@@ -713,14 +721,14 @@ describe('the game', () => {
     const newer = { ...record(['goo_manager']), signature: 'newer' };
     let answer = (body) => body.record;
     await play({ 'POST /api/play': (body) => {
-      localStorage.setItem('dead-but-dreaming:record', JSON.stringify(newer));
+      localStorage.setItem(RECORD_KEY, JSON.stringify(newer));
       return played({}, { record: answer(body) });
-    } }, { 'dead-but-dreaming:record': { ...record(), signature: 'older' } });
+    } }, { [RECORD_KEY]: { ...record(), signature: 'older' } });
     expect(posted('/api/play').at(-1).body.record.signature).toBe('older');
-    expect(stored('dead-but-dreaming:record')).toEqual(newer);
+    expect(stored(RECORD_KEY)).toEqual(newer);
     answer = () => ({ ...record(['cult_leader']), signature: 'changed' });
     await vi.advanceTimersByTimeAsync(250);
-    expect(stored('dead-but-dreaming:record').signature).toBe('changed');
+    expect(stored(RECORD_KEY).signature).toBe('changed');
   });
 
   it('resends clicks after a dropped or stalled connection', async () => {
@@ -752,7 +760,9 @@ describe('the game', () => {
   it.each([502, 503, 504])('resends clicks while a restarting server answers %i', async (status) => {
     let failing = false;
     await play({ 'POST /api/play': () => {
-      if (!failing) return played();
+      if (!failing) {
+        return played();
+      }
       failing = false;
       return { ok: false, status, json: async () => { throw new SyntaxError('html'); } };
     } });
@@ -803,10 +813,56 @@ describe('the game', () => {
     expect($('menu-error').textContent).toBe('');
   });
 
+  it('sends a click made while an update is on its way with the next one', async () => {
+    await play();
+    document.querySelector('[data-action="resource"]').click();
+    document.querySelector('[data-action="manager"]').click();
+    await flush();
+    const [first, second] = posted('/api/play').slice(-2);
+    expect(first.body.actions).toEqual([{ type: 'resource', target: 'cultists' }]);
+    expect(second.body.actions).toEqual([{ type: 'manager', target: 'cultists' }]);
+  });
+
+  it('clears the board when a game stops', async () => {
+    await play();
+    expect(document.querySelectorAll('#game [data-action]')).not.toHaveLength(0);
+    await click($('main-menu-button'));
+    expect(document.querySelectorAll('#game [data-action]')).toHaveLength(0);
+  });
+
+  it('runs one timer however often a game is started', async () => {
+    const waiting = [];
+    await boot({ routes: { ...NEW_GAME, 'POST /api/new-game': () => new Promise((resolve) => { waiting.push(resolve); }) } });
+    await click($('new-game'));
+    $('name-input').value = 'Dagon';
+    $('name-form').requestSubmit();
+    $('name-form').requestSubmit();
+    await flush();
+    expect(waiting).toHaveLength(2);
+    for (const answer of waiting) {
+      answer({ save: save() });
+    }
+    await flush();
+    expect(shown()).toEqual(['game']);
+    await click($('main-menu-button'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops the game with a message when an update can't be drawn", async () => {
+    let current = played();
+    await play({ 'POST /api/play': () => current });
+    current = played({ resources: null });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(shown()).toEqual(['main-menu']);
+    expect($('menu-error').textContent).not.toBe('');
+    const ticks = posted('/api/play').length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(posted('/api/play')).toHaveLength(ticks);
+  });
+
   it('does nothing when the upgrade filters change before a game is drawn', async () => {
     await boot();
-    $('type-filter').value = 'speed';
-    $('type-filter').dispatchEvent(new Event('change'));
+    choose('type-filter', 'speed');
     expect(document.querySelectorAll('.upgrade-button')).toHaveLength(0);
   });
 
@@ -817,8 +873,7 @@ describe('the game', () => {
     window.dispatchEvent(new Event('pagehide'));
     expect(beacon).not.toHaveBeenCalled();
     localStorage.clear();
-    await boot({ routes: { 'GET /api/account': { username: 'pilot' }, 'POST /api/new-game': { save: save() },
-      'POST /api/play': played(), 'POST /api/sync': { saves: {}, deleted: [], record: record() } } });
+    await boot({ routes: { 'GET /api/account': { username: 'pilot' }, ...NEW_GAME, ...EMPTY_ACCOUNT } });
     window.dispatchEvent(new Event('pagehide'));
     expect(beacon).not.toHaveBeenCalled();
     await startNewGame();
@@ -833,7 +888,7 @@ describe('the game', () => {
     expect($('show-stats').hidden).toBe(true);
     let stats = { rows: [], total: { sanity: 0, worlds: 0 } };
     await boot({ routes: { 'GET /api/account': { username: 'pilot' }, 'GET /api/stats': () => stats,
-      'POST /api/sync': { saves: {}, deleted: [], record: record() } } });
+      ...EMPTY_ACCOUNT } });
     expect($('show-stats').hidden).toBe(false);
     await click($('show-stats'));
     expect(shown()).toEqual(['stats']);
